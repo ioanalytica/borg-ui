@@ -1,10 +1,10 @@
 {
-  "generatedAt": "2026-12-03T09:10:42.523Z",
+  "generatedAt": "2026-12-03T09:28:46.663Z",
   "reportUrl": "",
   "metadata": {
     "title": "PR #199 visual report",
     "commitSha": "f75564b09f4a",
-    "runUrl": "https://github.com/ioanalytica/borg-ui/actions/runs/47073243852"
+    "runUrl": "https://github.com/ioanalytica/borg-ui/actions/runs/47076208517"
   },
   "totals": {
     "baseline": 1476,
