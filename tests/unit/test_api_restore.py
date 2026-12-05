@@ -661,7 +661,9 @@ class TestRestoreStart:
 
         assert response.status_code == 200
         assert response.json()["process_terminated"] is True
-        request_cancel.assert_awaited_once_with(op.id)
+        request_cancel.assert_awaited_once_with(
+            op.id, expected_identity=("restore", repo.id, "run-cancel")
+        )
         cancel_restore.assert_awaited_once_with(op.id)
         test_db.expire_all()
         assert op.status == "cancelled"

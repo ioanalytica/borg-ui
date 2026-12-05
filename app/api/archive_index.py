@@ -725,8 +725,13 @@ async def _stop_history_writers(db: Session, repository_id: int) -> None:
             return
         # Read before the cancel: the runner drops the task as it finishes,
         # and a run that ended on its own meanwhile needs no waiting.
-        task = operation_runner.running_tasks.get(op.id)
-        await operation_runner.request_cancel(op.id)
+        operation_id = op.id
+        expected_identity = (op.kind, op.repository_id, op.run_id)
+        task = operation_runner.running_tasks.get(operation_id)
+        db.rollback()
+        await operation_runner.request_cancel(
+            operation_id, expected_identity=expected_identity
+        )
         remaining = deadline - monotonic()
         if task is not None and remaining > 0:
             done, _ = await asyncio.wait({task}, timeout=remaining)
@@ -736,13 +741,13 @@ async def _stop_history_writers(db: Session, repository_id: int) -> None:
             # No task here: the row is another worker's, or it ended between
             # the query and the cancel. Only the second one lets this go on.
             db.rollback()
-            if db.get(Operation, op.id).status != "running":
+            if db.get(Operation, operation_id).status != "running":
                 continue
         raise HTTPException(
             status_code=409,
             detail={
                 "key": "backend.errors.archives.historyRunning",
-                "params": {"operationId": op.id},
+                "params": {"operationId": operation_id},
             },
         )
 

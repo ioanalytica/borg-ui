@@ -1154,7 +1154,15 @@ async def cancel_delete_job(
         # The runner owns the kill and writes the terminal status (spec 7.7).
         from app.services.operations.runner import operation_runner
 
-        await operation_runner.request_cancel(job_id)
+        expected_identity = (
+            job.operation.kind,
+            job.operation.repository_id,
+            job.operation.run_id,
+        )
+        db.rollback()
+        await operation_runner.request_cancel(
+            job_id, expected_identity=expected_identity
+        )
         return {"message": "backend.success.archives.deletionCancelled"}
     except HTTPException:
         raise

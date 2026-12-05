@@ -7,7 +7,12 @@ from types import SimpleNamespace
 from typing import Any, Optional
 from datetime import datetime
 
-from app.database.database import ends_read_on_return, get_db
+from app.database.database import (
+    ends_read_on_return,
+    get_db,
+    run_transaction_off_loop,
+    session_has_connection,
+)
 from app.database.models import (
     AgentJob,
     AgentJobLog,
@@ -677,8 +682,41 @@ async def cancel_backup_job(job_id: int, current_user: User, db: Session):
         repo = _get_job_repository(db, job.repository)
         if repo:
             check_repo_access(db, current_user, repo, "operator")
+        username = current_user.username
 
         operation = is_backup_operation(job)
+        expected_identity = (
+            (job.operation.kind, job.operation.repository_id, job.operation.run_id)
+            if operation
+            else None
+        )
+        server_cancel_write = False
+        cancelled_at = None
+        cancel_message = None
+
+        async def ensure_same_job() -> None:
+            if expected_identity is None:
+                return
+            same = await run_transaction_off_loop(
+                db,
+                lambda: (
+                    db.query(Operation.id)
+                    .filter(
+                        Operation.id == job_id,
+                        Operation.kind == expected_identity[0],
+                        Operation.repository_id == expected_identity[1],
+                        Operation.run_id == expected_identity[2],
+                    )
+                    .first()
+                    is not None
+                ),
+            )
+            if not same:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"key": "backend.errors.backup.canOnlyCancelRunningJobs"},
+                )
+
         # A backup still waiting for its lane has no agent job yet; the
         # runner takes it off the queue like a server backup.
         queued_for_agent = (
@@ -701,7 +739,11 @@ async def cancel_backup_job(job_id: int, current_user: User, db: Session):
                     },
                 )
             if operation:
-                await operation_runner.request_cancel(job.id)
+                db.rollback()
+                await operation_runner.request_cancel(
+                    job_id, expected_identity=expected_identity
+                )
+                await ensure_same_job()
             if not taken:
                 # The command goes out from here: the runner's watcher sends
                 # it only for a task this process runs.
@@ -714,17 +756,34 @@ async def cancel_backup_job(job_id: int, current_user: User, db: Session):
                 # Spec 7.7: the flag first, so the executor keeps `cancelled`
                 # over the service's later `failed` write for the killed
                 # process (the phase 7 restore pattern).
-                await operation_runner.request_cancel(job.id)
+                db.rollback()
+                accepted = await operation_runner.request_cancel(
+                    job_id, expected_identity=expected_identity
+                )
+                if not accepted and getattr(
+                    operation_runner, "is_finalizing", lambda _id: False
+                )(job_id):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "key": "backend.errors.backup.canOnlyCancelRunningJobs"
+                        },
+                    )
+                await ensure_same_job()
             process_killed = await backup_service.cancel_backup(job_id)
-            job.status = "cancelled"
-            job.completed_at = datetime.utcnow()
-            job.error_message = (
+            server_cancel_write = True
+            cancelled_at = datetime.utcnow()
+            cancel_message = (
                 CANCELLED_BY_USER if process_killed else CANCELLED_PROCESS_NOT_FOUND
             )
         elif operation and job.status == "pending":
             # A queued backup is new in this phase (it waits for the lane);
             # the runner marks it cancelled directly.
-            await operation_runner.request_cancel(job.id)
+            db.rollback()
+            await operation_runner.request_cancel(
+                job_id, expected_identity=expected_identity
+            )
+            await ensure_same_job()
             process_killed = False
         elif job.maintenance_status in RUNNING_BACKUP_MAINTENANCE_FAILURES:
             maintenance_result = await _cancel_running_maintenance_job(db, job)
@@ -739,12 +798,77 @@ async def cancel_backup_job(job_id: int, current_user: User, db: Session):
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"key": "backend.errors.backup.canOnlyCancelRunningJobs"},
             )
-        db.commit()
+
+        def commit_cancel():
+            if server_cancel_write:
+                changed = (
+                    db.query(Operation)
+                    .filter(
+                        Operation.id == job_id,
+                        Operation.kind == expected_identity[0],
+                        Operation.repository_id == expected_identity[1],
+                        Operation.run_id == expected_identity[2],
+                        Operation.status.in_(("running", "failed")),
+                    )
+                    .update(
+                        {
+                            Operation.status: "cancelled",
+                            Operation.completed_at: cancelled_at,
+                            Operation.error_message: cancel_message,
+                        },
+                        synchronize_session=False,
+                    )
+                )
+                if changed:
+                    db.commit()
+                    return
+                current = (
+                    db.query(Operation.status)
+                    .filter(
+                        Operation.id == job_id,
+                        Operation.kind == expected_identity[0],
+                        Operation.repository_id == expected_identity[1],
+                        Operation.run_id == expected_identity[2],
+                    )
+                    .scalar()
+                )
+                db.rollback()
+                if current == "cancelled":
+                    return
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"key": "backend.errors.backup.canOnlyCancelRunningJobs"},
+                )
+            if expected_identity is not None:
+                same = (
+                    db.query(Operation.id)
+                    .filter(
+                        Operation.id == job_id,
+                        Operation.kind == expected_identity[0],
+                        Operation.repository_id == expected_identity[1],
+                        Operation.run_id == expected_identity[2],
+                    )
+                    .first()
+                    is not None
+                )
+                if not same:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "key": "backend.errors.backup.canOnlyCancelRunningJobs"
+                        },
+                    )
+            db.commit()
+
+        await run_transaction_off_loop(
+            db, commit_cancel, independent_worker=session_has_connection(db)
+        )
 
         logger.info(
             "Backup cancelled",
             job_id=job_id,
-            user=current_user.username,
+            user=username,
             process_killed=process_killed,
         )
         return {

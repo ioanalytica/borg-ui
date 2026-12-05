@@ -185,6 +185,8 @@ async def test_the_executor_passes_the_choice_to_the_service(params, expected):
         resumed=False,
     )
     facade = SimpleNamespace(
+        operation=operation,
+        _details=object(),
         archive="a",
         destination="/dest",
         repository_type="local",
@@ -194,7 +196,11 @@ async def test_the_executor_passes_the_choice_to_the_service(params, expected):
         restored_size=1,
     )
 
+    async def inline_db_turn(db, work, *args, **kwargs):
+        return work(*args)
+
     with (
+        patch.object(executor, "run_transaction_off_loop", new=inline_db_turn),
         patch.object(executor, "RestoreJobFacade", return_value=facade),
         patch.object(executor, "cancel_watcher", new=AsyncMock()),
         # no hooks configured (#1518)

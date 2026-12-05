@@ -2,6 +2,8 @@ import asyncio
 
 from sqlalchemy.exc import OperationalError
 
+from app.database.database import run_transaction_off_loop
+
 
 def _is_sqlite_lock_error(db, exc: OperationalError) -> bool:
     bind = getattr(db, "bind", None)
@@ -17,18 +19,30 @@ async def commit_with_retry(
     prepare=None,
     logger=None,
     action: str = "commit",
+    off_loop: bool = False,
+    keep=(),
     **log_fields,
 ):
     """Retry transient SQLite lock failures during async job updates."""
     attempt = 0
     while True:
         try:
-            if prepare is not None:
-                prepare()
-            db.commit()
+            if off_loop:
+
+                def commit_turn():
+                    if prepare is not None:
+                        prepare()
+                    db.commit()
+
+                await run_transaction_off_loop(db, commit_turn, keep=keep)
+            else:
+                if prepare is not None:
+                    prepare()
+                db.commit()
             return
         except OperationalError as exc:
-            db.rollback()
+            if not off_loop:
+                db.rollback()
             if not _is_sqlite_lock_error(db, exc) or attempt >= retries:
                 raise
 

@@ -3154,7 +3154,9 @@ class TestCancelFromActivity:
             )
 
         assert response.status_code == 200, response.text
-        request_cancel.assert_awaited_once_with(op.id)
+        request_cancel.assert_awaited_once_with(
+            op.id, expected_identity=(op.kind, op.repository_id, op.run_id)
+        )
 
     @pytest.mark.parametrize("kind", ["prune", "backup"])
     def test_a_finished_job_is_409_whatever_its_kind(
@@ -3443,7 +3445,9 @@ class TestCancelFromActivity:
 
         assert response.status_code == 200, response.text
         assert response.json()["process_terminated"] is True
-        request_cancel.assert_awaited_once_with(job.id)
+        request_cancel.assert_awaited_once_with(
+            job.id, expected_identity=(job.kind, job.repository_id, job.run_id)
+        )
         kill.assert_awaited_once_with(job.id)
         test_db.expire_all()
         assert test_db.get(Operation, job.id).status == "cancelled"
@@ -3558,7 +3562,9 @@ class TestCancelFromActivity:
             )
 
         assert response.status_code == 200, response.text
-        request_cancel.assert_awaited_once_with(op.id)
+        request_cancel.assert_awaited_once_with(
+            op.id, expected_identity=(op.kind, op.repository_id, op.run_id)
+        )
 
     @staticmethod
     def _agent_job(test_db, repo, op, *, status, kind="check", link=True):
@@ -3626,7 +3632,9 @@ class TestCancelFromActivity:
         )
 
         assert response.status_code == 200, response.text
-        request_cancel.assert_awaited_once_with(op.id)
+        request_cancel.assert_awaited_once_with(
+            op.id, expected_identity=(op.kind, op.repository_id, op.run_id)
+        )
         test_db.expire_all()
         assert test_db.get(AgentJob, job.id).status == "canceled"
 
@@ -3757,7 +3765,9 @@ class TestCancelFromActivity:
             )
 
         assert response.status_code == 200, response.text
-        request_cancel.assert_awaited_once_with(job.id)
+        request_cancel.assert_awaited_once_with(
+            job.id, expected_identity=(job.kind, job.repository_id, job.run_id)
+        )
         test_db.expire_all()
         assert test_db.get(AgentJob, agent_job.id).status == "canceled"
         assert test_db.get(Operation, job.id).status == "cancelled"

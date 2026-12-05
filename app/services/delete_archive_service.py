@@ -4,8 +4,12 @@ from pathlib import Path
 import structlog
 from sqlalchemy.orm import Session
 from app.utils.proc_stat import get_process_start_time
-from app.database.models import Repository
-from app.database.database import JobSessionTurns, SessionLocal
+from app.database.models import Operation, Repository
+from app.database.database import (
+    JobSessionTurns,
+    SessionLocal,
+    run_transaction_off_loop,
+)
 from app.config import settings
 from app.core.borg import borg
 from app.core.borg_errors import is_borg_warning_exit_code
@@ -331,19 +335,34 @@ class DeleteArchiveService:
 
     async def cancel_delete(self, job_id: int, db: Session):
         """Cancel a running delete job"""
-        job = resolve_maintenance_job(db, job_id, "delete_archive")
-        if not job:
-            raise ValueError(f"Delete job {job_id} not found")
 
-        if job.status != "running":
-            raise ValueError(
-                f"Delete job {job_id} is not running (status: {job.status})"
+        def cancel_in_db():
+            job = resolve_maintenance_job(db, job_id, "delete_archive")
+            if not job:
+                raise ValueError(f"Delete job {job_id} not found")
+
+            if job.status != "running":
+                raise ValueError(
+                    f"Delete job {job_id} is not running (status: {job.status})"
+                )
+
+            changed = (
+                db.query(Operation)
+                .filter(
+                    Operation.id == job_id,
+                    Operation.kind == "delete_archive",
+                    Operation.status == "running",
+                )
+                .update({Operation.status: "cancelled"}, synchronize_session=False)
             )
+            if not changed:
+                db.refresh(job.operation)
+                raise ValueError(
+                    f"Delete job {job_id} is not running (status: {job.status})"
+                )
+            db.commit()
 
-        # Mark as cancelled in database
-        job.status = "cancelled"
-        db.commit()
-
+        await run_transaction_off_loop(db, cancel_in_db)
         logger.info("Delete job marked for cancellation", job_id=job_id)
 
 

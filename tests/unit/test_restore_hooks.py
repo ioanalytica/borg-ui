@@ -105,6 +105,65 @@ async def test_failing_pre_restore_hook_cancels_the_restore_but_post_still_runs(
 
 
 @pytest.mark.asyncio
+async def test_cancel_during_post_hooks_preserves_pre_hook_notification(
+    db, repository, monkeypatch, notified
+):
+    import app.services.operations.executors.restore as restore_executor
+
+    load_default_executors()
+    repository.pre_restore_script = "exit 3"
+    db.commit()
+    op = _operation(db, repository)
+    ctx = FakeContext(db, op)
+    monkeypatch.setattr(SERVICE, _fake_service(db))
+    original_hooks = restore_executor.run_restore_hooks
+
+    async def cancel_after_post(*args, **kwargs):
+        result = await original_hooks(*args, **kwargs)
+        if args[2] == "post-restore":
+            ctx._cancelled = True
+        return result
+
+    monkeypatch.setattr(restore_executor, "run_restore_hooks", cancel_after_post)
+    outcome = await get_executor("restore")(ctx)
+
+    assert outcome.status == "failed"
+    assert db.get(Operation, op.id).status == "cancelled"
+    assert len(notified) == 1
+    assert "preRestoreHooksFailed" in notified[0]
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_restore_verdict_selects_failure_post_hook(
+    db, repository, monkeypatch, tmp_path
+):
+    import app.services.operations.executors.restore as restore_executor
+
+    load_default_executors()
+    out = tmp_path / "hooks.txt"
+    repository.post_restore_script = HOOK_ENV.replace("{out}", str(out))
+    db.commit()
+    op = _operation(db, repository)
+    ctx = FakeContext(db, op)
+    monkeypatch.setattr(SERVICE, _fake_service(db))
+    read_verdict = restore_executor._read_restore_after_service
+
+    def cancel_after_verdict(*args, **kwargs):
+        verdict = read_verdict(*args, **kwargs)
+        ctx._cancelled = True
+        return verdict
+
+    monkeypatch.setattr(
+        restore_executor, "_read_restore_after_service", cancel_after_verdict
+    )
+    outcome = await get_executor("restore")(ctx)
+
+    assert outcome.status == "failed"
+    assert db.get(Operation, op.id).status == "cancelled"
+    assert _lines(out) == ["post-restore|nas-2026-09-08|/restore/target|failure|"]
+
+
+@pytest.mark.asyncio
 async def test_continue_on_restore_hook_failure_lets_the_restore_run(
     db, repository, monkeypatch
 ):

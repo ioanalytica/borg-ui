@@ -1225,8 +1225,9 @@ class TestRebuild:
         stopping = asyncio.Event()
         task = asyncio.create_task(stopping.wait())
 
-        async def request_cancel(operation_id):
+        async def request_cancel(operation_id, *, expected_identity):
             assert operation_id == op.id
+            assert expected_identity == (op.kind, op.repository_id, op.run_id)
             # what the runner writes as the run ends
             op.status = "cancelled"
             test_db.commit()
@@ -1266,8 +1267,9 @@ class TestRebuild:
         _start(first)
         claimed = []
 
-        async def request_cancel(operation_id):
+        async def request_cancel(operation_id, *, expected_identity):
             op = test_db.get(Operation, operation_id)
+            assert expected_identity == (op.kind, op.repository_id, op.run_id)
             op.status = "cancelled"
             # The runner claims the next queued writer as this one ends.
             if not claimed:
@@ -1306,7 +1308,8 @@ class TestRebuild:
         op = _op(test_db, repo, "history_index", status="running")
         task = asyncio.create_task(asyncio.Event().wait())
 
-        async def request_cancel(operation_id):
+        async def request_cancel(operation_id, *, expected_identity):
+            assert expected_identity[0] == "history_index"
             return True
 
         monkeypatch.setattr(
@@ -1336,7 +1339,8 @@ class TestRebuild:
         repo = _repo(test_db)
         _op(test_db, repo, "history_index", status="running")
 
-        async def request_cancel(operation_id):
+        async def request_cancel(operation_id, *, expected_identity):
+            assert expected_identity[0] == "history_index"
             return False
 
         monkeypatch.setattr(

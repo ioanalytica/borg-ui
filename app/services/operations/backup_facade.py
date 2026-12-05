@@ -440,7 +440,15 @@ async def wait_for_backup_operation(
             return "pending" if operation.status == "queued" else operation.status
         if is_cancelled is not None and not cancel_sent and is_cancelled():
             cancel_sent = True
-            await operation_runner.request_cancel(operation_id)
+            expected_identity = (
+                operation.kind,
+                operation.repository_id,
+                operation.run_id,
+            )
+            db.rollback()
+            await operation_runner.request_cancel(
+                operation_id, expected_identity=expected_identity
+            )
         db.rollback()
         await asyncio.sleep(poll_interval_seconds)
 

@@ -22,8 +22,15 @@ from datetime import datetime
 from typing import Optional
 
 import structlog
+from sqlalchemy.orm import Session
 
 from app.utils.datetime_utils import utc_now
+from app.database.database import (
+    checkout_can_wait,
+    run_off_loop,
+    run_transaction_off_loop,
+    session_has_connection,
+)
 
 from app.database.models import Operation, Repository, ScriptExecution
 from app.services.agent_job_dispatcher import (
@@ -693,17 +700,19 @@ async def _enter_plan_slot(ctx) -> Optional[Outcome]:
         backup_plan_execution_service,
     )
 
-    run_id = ctx.db.get(Operation, ctx.operation_id).backup_plan_run_id
-    # no transaction held open while the scripts run
-    ctx.db.rollback()
+    operation = ctx.operation
+    run_id = operation.backup_plan_run_id
     verdict = await backup_plan_execution_service.enter_backup_slot(run_id)
     if ctx.cancelled():
         # cancelled while the scripts ran: a cancel, whatever they decided
-        ctx.db.expire_all()
-        operation = ctx.db.get(Operation, ctx.operation_id)
-        operation.status = "cancelled"
-        operation.error_message = CANCELLED_BY_USER
-        ctx.db.commit()
+        def mark_cancelled():
+            ctx.db.expire_all()
+            operation = ctx.db.get(Operation, ctx.operation_id)
+            operation.status = "cancelled"
+            operation.error_message = CANCELLED_BY_USER
+            ctx.db.commit()
+
+        await run_transaction_off_loop(ctx.db, mark_cancelled, keep=(operation,))
         return Outcome(status="failed", error_message=CANCELLED_BY_USER)
     if verdict.status == "skipped":
         return Outcome(
@@ -719,35 +728,62 @@ async def _enter_plan_slot(ctx) -> Optional[Outcome]:
 async def run_backup(ctx) -> Outcome:
     from app.services.backup_service import backup_service
 
-    repository = (
-        ctx.db.get(Repository, ctx.repository_id)
-        if ctx.repository_id is not None
-        else None
+    kept = []
+
+    def load_inputs():
+        repository = (
+            ctx.db.get(Repository, ctx.repository_id)
+            if ctx.repository_id is not None
+            else None
+        )
+        operation = ctx.db.get(Operation, ctx.operation_id)
+        kept.extend(row for row in (repository, operation) if row is not None)
+        return repository, operation
+
+    repository, operation = await run_transaction_off_loop(
+        ctx.db, load_inputs, keep=kept
     )
     if repository is None:
         return Outcome(status="skipped", skip_reason="repository_missing")
 
     params = ctx.params
-    operation = ctx.db.get(Operation, ctx.operation_id)
     # A backup the agent kept running through a restart entered its plan's
     # slot before it: the plan's pre-backup scripts are not run again.
     if operation.backup_plan_run_id is not None and not ctx.resumed:
         stood_down = await _enter_plan_slot(ctx)
         if stood_down is not None:
             return stood_down
-    job = BackupJobFacade(ctx.db, ctx.db.get(Operation, ctx.operation_id))
 
-    executor = _backup_executor(ctx, job, repository)
-    if executor != (params.get("executor") or "server"):
-        refusal = _sources_refusal(repository, params)
-        if refusal is not None:
-            job.status = "failed"
-            job.error_message = refusal
-            job.completed_at = datetime.utcnow()
-            ctx.db.commit()
-            return Outcome(status="failed", error_message=refusal)
-        _record_backup_executor(ctx, job, repository, executor)
+    def prepare_backup():
+        # A plan slot can have changed the row or repository while we
+        # awaited it. The original rollback before that await expired both.
+        ctx.db.expire_all()
+        operation = ctx.db.get(Operation, ctx.operation_id)
+        job = BackupJobFacade(ctx.db, operation)
+        kept.append(job.details)
+        executor = _backup_executor(ctx, job, repository)
+        if executor != (params.get("executor") or "server"):
+            refusal = _sources_refusal(repository, params)
+            if refusal is not None:
+                job.status = "failed"
+                job.error_message = refusal
+                job.completed_at = datetime.utcnow()
+                ctx.db.commit()
+                return job, executor, Outcome(status="failed", error_message=refusal)
+            _record_backup_executor(ctx, job, repository, executor)
+        return job, executor, None
+
+    job, executor, refusal = await run_transaction_off_loop(
+        ctx.db, prepare_backup, keep=kept
+    )
+    if refusal is not None:
+        return refusal
     if executor == EXECUTOR_AGENT:
+        # The existing agent path queries through this session before its
+        # awaits. Acquire its connection off-loop; the verdict turn releases
+        # it after the agent path returns.
+        if isinstance(ctx.db, Session) and checkout_can_wait(ctx.db.get_bind()):
+            await run_off_loop(ctx.db.connection)
         await _run_agent_backup(ctx, job, repository, params)
     else:
         watcher = asyncio.create_task(cancel_watcher(ctx, _cancel_server_backup))
@@ -761,6 +797,15 @@ async def run_backup(ctx) -> Outcome:
         finally:
             watcher.cancel()
 
+    return await run_transaction_off_loop(
+        ctx.db,
+        lambda: _read_backup_verdict(ctx, repository, executor),
+        keep=(operation, repository),
+        independent_worker=session_has_connection(ctx.db),
+    )
+
+
+def _read_backup_verdict(ctx, repository, executor: str) -> Outcome:
     # The service ran in its own session and committed there. Expire this one
     # so the verdict it wrote is read back rather than assumed.
     ctx.db.expire_all()

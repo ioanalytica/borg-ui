@@ -5098,7 +5098,16 @@ async def _apply_index_mode_change(
         # anything that started is left to finish, as the mode promises.
         db.refresh(operation)
         if operation.status == "queued":
-            await operation_runner.request_cancel(operation.id)
+            operation_id = operation.id
+            expected_identity = (
+                operation.kind,
+                operation.repository_id,
+                operation.run_id,
+            )
+            db.rollback()
+            await operation_runner.request_cancel(
+                operation_id, expected_identity=expected_identity
+            )
 
 
 def _relink_over_cancelled(

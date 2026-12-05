@@ -2,6 +2,7 @@ import asyncio
 import concurrent.futures
 import functools
 import inspect
+import threading
 import weakref
 
 from sqlalchemy import create_engine, event, inspect as sa_inspect, MetaData
@@ -267,6 +268,24 @@ def checkout_can_wait(bind) -> bool:
     return isinstance(getattr(bind, "pool", None), QueuePool)
 
 
+def session_has_connection(db: Session) -> bool:
+    """Whether this session's current transaction already owns a connection.
+
+    SQLAlchemy has no public predicate for this. Reading the transaction's
+    connection map does not start a transaction or check out a connection.
+    If that map changes in a future version, conservatively use an
+    independent worker for any active transaction.
+    """
+    get_transaction = getattr(db, "get_transaction", None)
+    if get_transaction is None:
+        # Test doubles with no real connection cannot own one.
+        return False
+    transaction = get_transaction()
+    if transaction is None:
+        return False
+    return bool(getattr(transaction, "_connections", True))
+
+
 # Threads of their own for `run_off_loop`; its callers wait for one at a time.
 _OFF_LOOP_WORKERS = 4
 _OFF_LOOP_THREADS = concurrent.futures.ThreadPoolExecutor(
@@ -274,14 +293,40 @@ _OFF_LOOP_THREADS = concurrent.futures.ThreadPoolExecutor(
 )
 
 
-async def run_off_loop(function, *args):
+def _submit_independent_worker(function, *args) -> concurrent.futures.Future:
+    """Give a turn that releases a held connection its own worker.
+
+    Blocked pool checkouts can occupy every shared worker. A terminal write
+    using an already-held connection must still run to give one back.
+    """
+    work = concurrent.futures.Future()
+
+    def invoke():
+        try:
+            work.set_result(function(*args))
+        except BaseException as exc:
+            work.set_exception(exc)
+
+    threading.Thread(target=invoke, name="db-held-turn", daemon=True).start()
+    return work
+
+
+async def run_off_loop(function, *args, independent_worker=False):
     """Run `function` in a thread and return its result, for blocking database
     work of code on the event loop: on the loop, a wait for a pooled connection
     holds every request. The thread is not one of AnyIO's worker threads,
     which the requests holding the connections may wait for. A caller that is
     cancelled meanwhile still waits for the thread to finish before it goes
-    on, so its cleanup never runs while the thread is still at work."""
-    work = _OFF_LOOP_THREADS.submit(function, *args)
+    on, so its cleanup never runs while the thread is still at work.
+
+    `independent_worker` is for a turn that can release a connection already
+    held by its session: it cannot queue behind workers blocked on checkout.
+    """
+    work = (
+        _submit_independent_worker(function, *args)
+        if independent_worker
+        else _OFF_LOOP_THREADS.submit(function, *args)
+    )
     try:
         return await asyncio.shield(asyncio.wrap_future(work))
     except asyncio.CancelledError:
@@ -294,7 +339,9 @@ async def run_off_loop(function, *args):
         raise
 
 
-async def run_transaction_off_loop(db: Session, work, *args, keep=()):
+async def run_transaction_off_loop(
+    db: Session, work, *args, keep=(), keep_result=False, independent_worker=False
+):
     """Run `work(*args)`, which uses `db`, in a thread of `run_off_loop` and
     end `db`'s transaction there, whether `work` returns or raises: a lock it
     took is never kept across a turn of the loop (on SQLite the write lock is
@@ -309,20 +356,24 @@ async def run_transaction_off_loop(db: Session, work, *args, keep=()):
     after a failed query it caught). When it raises they expire with the
     rest: a caller must not read them on the loop then.
 
+    `keep_result` does the same for an instance `work` has just loaded, which
+    the caller could not have named in `keep` before the call.
+
     A pool of the tests keeps its connection in its thread; there `work`
     runs here, ended the same way."""
 
     def ended():
         try:
             result = work(*args)
-            end_read_loaded(db, *keep)
+            kept_result = (result,) if keep_result and result is not None else ()
+            end_read_loaded(db, *keep, *kept_result)
         except BaseException:
             db.rollback()
             raise
         return result
 
     if checkout_can_wait(db.get_bind()):
-        return await run_off_loop(ended)
+        return await run_off_loop(ended, independent_worker=independent_worker)
     return ended()
 
 

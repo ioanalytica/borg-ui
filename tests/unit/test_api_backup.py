@@ -312,7 +312,8 @@ class TestBackupStart:
         test_db.commit()
         calls = []
 
-        async def _request_cancel(operation_id):
+        async def _request_cancel(operation_id, *, expected_identity):
+            assert expected_identity == ("backup", repo.id, "r1")
             calls.append(("flag", operation_id))
             return True
 

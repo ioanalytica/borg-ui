@@ -1349,6 +1349,7 @@ class BackupPlanExecutionService:
         cancelled_repositories = 0
         cancelled_backup_jobs = 0
         processes_terminated = 0
+        cancellation_requests = []
 
         run.status = "cancelled"
         run.completed_at = now
@@ -1371,11 +1372,17 @@ class BackupPlanExecutionService:
                 job = resolve_backup_job(db, child.backup_operation_id)
                 if job is not None and job.status not in TERMINAL_STATUSES:
                     was_running = job.status == "running"
-                    if (
-                        await operation_runner.request_cancel(child.backup_operation_id)
-                        and was_running
-                    ):
-                        processes_terminated += 1
+                    cancellation_requests.append(
+                        (
+                            child.backup_operation_id,
+                            was_running,
+                            (
+                                job.operation.kind,
+                                job.operation.repository_id,
+                                job.operation.run_id,
+                            ),
+                        )
+                    )
                     cancelled_backup_jobs += 1
 
             child.status = "cancelled"
@@ -1384,6 +1391,16 @@ class BackupPlanExecutionService:
             cancelled_repositories += 1
 
         db.commit()
+        # Commit the plan state before the runner needs a separate
+        # connection to cancel queued child operations.
+        for operation_id, was_running, expected_identity in cancellation_requests:
+            if (
+                await operation_runner.request_cancel(
+                    operation_id, expected_identity=expected_identity
+                )
+                and was_running
+            ):
+                processes_terminated += 1
         return {
             "cancelled_repositories": cancelled_repositories,
             "cancelled_backup_jobs": cancelled_backup_jobs,

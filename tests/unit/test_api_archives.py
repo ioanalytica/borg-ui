@@ -1043,7 +1043,14 @@ class TestDeleteJobCancel:
         assert response.json() == {
             "message": "backend.success.archives.deletionCancelled"
         }
-        request_cancel.assert_awaited_once_with(job.id)
+        request_cancel.assert_awaited_once_with(
+            job.id,
+            expected_identity=(
+                job.kind,
+                job.repository_id,
+                job.run_id,
+            ),
+        )
 
     def test_cancel_finished_delete_job_leaves_it_alone(
         self, test_client: TestClient, admin_headers, test_db

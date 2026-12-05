@@ -15,9 +15,16 @@ from typing import Awaitable, Callable, Optional
 import structlog
 from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.core.borg_major import is_borg2
 from app.core.borg_router import BorgRouter
+from app.database.database import (
+    checkout_can_wait,
+    run_off_loop,
+    run_transaction_off_loop,
+    session_has_connection,
+)
 from app.database.models import AgentJob, AgentMachine, Operation, Repository, utc_now
 from app.services.operations import executors
 from app.services.operations.job_facade import MaintenanceJobFacade
@@ -503,7 +510,9 @@ def _hands_over(ctx, repository: Repository) -> bool:
     return ctx.kind in _CLAIMING_KINDS and _borg2_server_service(repository)
 
 
-async def _hand_over_to_service(ctx, claimed_at: Optional[datetime]) -> None:
+async def _hand_over_to_service(
+    ctx, claimed_at: Optional[datetime], repository: Repository
+) -> None:
     """Give the row the service the shape it claims. The runner's claim wrote
     `running` with a `started_at`; the Borg 2 server services claim the row
     again through `claim_running`, which takes a `running` row only without
@@ -538,6 +547,8 @@ async def _hand_over_to_service(ctx, claimed_at: Optional[datetime]) -> None:
     await commit_with_retry(
         ctx.db,
         prepare=clear_start,
+        off_loop=True,
+        keep=(ctx.operation, repository),
         logger=logger,
         action="maintenance_hand_over",
         operation_id=ctx.operation_id,
@@ -569,7 +580,12 @@ async def _run(
     `wait_on_kept` is the wait of a resumed run for a kind whose verdict
     the agent's report does not write on the row (the restore check, which
     maps it itself)."""
-    repository = _load_repository(ctx)
+    repository = await run_transaction_off_loop(
+        ctx.db,
+        lambda: _load_repository(ctx),
+        keep=(ctx.operation,),
+        keep_result=True,
+    )
     if repository is None:
         return Outcome(status="skipped", skip_reason="repository_missing")
 
@@ -587,8 +603,20 @@ async def _run(
         canceller = agent_canceller
 
     # The agent the work goes to; the repository may have another by the
-    # time it reports.
-    ran_on = repository.agent_machine_id if _agent_executed(repository) else None
+    # time it reports. A recovered run belongs to its kept job, even if the
+    # repository has since been assigned to a different agent.
+    if ctx.resumed:
+        ran_on = await run_transaction_off_loop(
+            ctx.db,
+            lambda: (
+                kept.agent_machine_id
+                if (kept := kept_agent_job(ctx.db, repository, ctx.operation))
+                else None
+            ),
+            keep=(repository, ctx.operation),
+        )
+    else:
+        ran_on = repository.agent_machine_id if _agent_executed(repository) else None
     if ctx.resumed:
         # An agent kept the work running through a restart: the wait is on
         # its job, and nothing is queued a second time
@@ -607,7 +635,16 @@ async def _run(
         # gave up on, a raise) leaves it that way, and the runner puts the
         # dispatch's start back when it writes the terminal state, so the
         # run keeps its place in the history and its duration.
-        await _hand_over_to_service(ctx, ctx.operation.started_at)
+        await _hand_over_to_service(ctx, ctx.operation.started_at, repository)
+    if (
+        on_agent
+        and isinstance(ctx.db, Session)
+        and checkout_can_wait(ctx.db.get_bind())
+    ):
+        # Agent service paths still query through this session on the loop.
+        # The handover above ended its transaction; restore the previous
+        # held-connection behavior without a blocking checkout on the loop.
+        await run_off_loop(ctx.db.connection)
     watcher = asyncio.create_task(cancel_watcher(ctx, canceller))
     try:
         # The kinds below pass `raise_busy`: an agent job the admission
@@ -634,7 +671,35 @@ async def _run(
             raise
     finally:
         watcher.cancel()
+        # A canceller may still be using ctx.db in a worker thread. Keep the
+        # session exclusively its own until that worker finishes, even when
+        # this task is being cancelled again during cleanup.
+        current_task = asyncio.current_task()
+        cancellations_before_cleanup = (
+            current_task.cancelling() if current_task is not None else 0
+        )
+        while not watcher.done():
+            try:
+                await asyncio.shield(watcher)
+            except asyncio.CancelledError:
+                pass
+        await asyncio.gather(watcher, return_exceptions=True)
+        if (
+            current_task is not None
+            and current_task.cancelling() > cancellations_before_cleanup
+        ):
+            raise asyncio.CancelledError
 
+    return await run_transaction_off_loop(
+        ctx.db,
+        lambda: _read_verdict(ctx, repository, on_agent, ran_on),
+        keep=(ctx.operation, repository),
+        independent_worker=session_has_connection(ctx.db),
+    )
+
+
+def _read_verdict(ctx, repository, on_agent: bool, ran_on: Optional[int]) -> Outcome:
+    """Read and finish the service's verdict in one short database turn."""
     # The service ran in its own session and committed there. Expire this
     # one so the verdict it wrote is read back rather than assumed.
     ctx.db.expire_all()
@@ -677,10 +742,9 @@ async def _run(
             status=status,
             result=result,
             # the agent's report ended the row and stamped the repository
-            # with it: a cancel accepted while it ran does not unsay that
+            # with it: a cancel accepted after this read does not unsay that
             settled=(
-                ctx.cancelled()
-                and ran_on is not None
+                ran_on is not None
                 and repository is not None
                 and _agent_finished(ctx.db, repository, operation, ran_on)
             ),

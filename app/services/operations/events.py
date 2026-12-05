@@ -22,6 +22,68 @@ def _jsonable(data: dict) -> dict:
     }
 
 
+def prepare_operation_updated(
+    op: Operation, db: Session
+) -> tuple[dict, list[str] | None]:
+    """Resolve the event payload and its permitted recipients in a DB turn.
+
+    The runner can do this in a worker thread, then deliver the prepared
+    event on the event loop without checking out a database connection there.
+    `None` recipients means the operation has no repository and goes to all.
+    """
+    repository = None
+    if op.repository_id is not None:
+        repository = db.get(Repository, op.repository_id)
+    data = _jsonable(
+        serialize_operation(
+            op,
+            repository_name=repository.name if repository is not None else None,
+            repository_path=repository.path if repository is not None else None,
+        )
+    )
+    if op.repository_id is None:
+        return data, None
+    if repository is None:
+        return data, []
+
+    recipients = []
+    for user_id in list(event_manager.connections.keys()):
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            continue
+        user = db.get(User, uid)
+        if user is None:
+            continue
+        try:
+            check_repo_access(db, user, repository, "viewer")
+        except Exception:
+            continue
+        recipients.append(user_id)
+    return data, recipients
+
+
+async def broadcast_prepared_operation_updated(
+    prepared: tuple[dict, list[str] | None], operation_id: int
+) -> None:
+    """Deliver a prepared operation event without reading the database."""
+    data, recipients = prepared
+    try:
+        if recipients is None:
+            await event_manager.broadcast_event("operation.updated", data)
+        else:
+            for user_id in recipients:
+                await event_manager.broadcast_event(
+                    "operation.updated", data, user_id=user_id
+                )
+    except Exception as exc:
+        logger.warning(
+            "Failed to broadcast operation.updated",
+            operation_id=operation_id,
+            error=str(exc),
+        )
+
+
 async def _broadcast_scoped(
     event_type: str, data: dict, db: Optional[Session], repository_id: Optional[int]
 ) -> None:

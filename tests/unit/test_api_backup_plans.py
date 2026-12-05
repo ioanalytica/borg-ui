@@ -3958,7 +3958,10 @@ class TestBackupPlanRoutes:
             )
 
         assert response.status_code == 200
-        request_cancel.assert_awaited_once_with(operation.id)
+        request_cancel.assert_awaited_once_with(
+            operation.id,
+            expected_identity=("backup", repo.id, "plan-run-1"),
+        )
         body = response.json()
         assert body["run"]["status"] == "cancelled"
         assert body["run"]["repositories"][0]["status"] == "cancelled"

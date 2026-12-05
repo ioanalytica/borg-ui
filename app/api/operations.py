@@ -876,8 +876,15 @@ async def cancel_operation(
     op = _get_operation_with_access(db, current_user, operation_id, "operator")
     if is_terminal(op):
         raise HTTPException(status_code=409, detail=ALREADY_FINISHED)
+    operation_id = op.id
+    expected_identity = (op.kind, op.repository_id, op.run_id)
     refuse_running_cancel(db, op)
-    accepted = await operation_runner.request_cancel(op.id)
+    # This request may wait for the runner's database turn. Give its read
+    # connection back first so simultaneous requests cannot fill the pool.
+    db.rollback()
+    accepted = await operation_runner.request_cancel(
+        operation_id, expected_identity=expected_identity
+    )
     if not accepted:
         raise HTTPException(status_code=409, detail=ALREADY_FINISHED)
     return {"status": "cancel_requested"}

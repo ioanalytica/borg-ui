@@ -6,8 +6,14 @@ from typing import Any, List, Literal, Optional
 import os  # noqa: F401
 from datetime import datetime, timezone
 
-from app.database.models import User, Repository
-from app.database.database import end_read_loaded, ends_read_on_return, get_db
+from app.database.models import Operation, User, Repository
+from app.database.database import (
+    end_read_loaded,
+    ends_read_on_return,
+    get_db,
+    run_transaction_off_loop,
+    session_has_connection,
+)
 from app.core.borg_errors import (
     get_exit_code_message,
     is_borg_warning_exit_code,
@@ -557,6 +563,7 @@ async def cancel_restore(
                 detail={"key": "backend.errors.restore.restoreJobNotFound"},
             )
         _require_restore_job_access(db, current_user, job, "operator")
+        username = current_user.username
 
         if job.status != "running":
             raise HTTPException(
@@ -570,20 +577,96 @@ async def cancel_restore(
         # `failed` for the killed process a moment later (spec 7.7). A
         # pre-phase-7 row has no operation and no task; request_cancel
         # answers False for it and the legacy write below still applies.
-        await operation_runner.request_cancel(job_id)
+        expected_identity = (
+            job.operation.kind,
+            job.operation.repository_id,
+            job.operation.run_id,
+        )
+        db.rollback()
+        accepted = await operation_runner.request_cancel(
+            job_id, expected_identity=expected_identity
+        )
+        if not accepted and getattr(
+            operation_runner, "is_finalizing", lambda _id: False
+        )(job_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"key": "backend.errors.restore.canOnlyCancelRunningJobs"},
+            )
+        same = await run_transaction_off_loop(
+            db,
+            lambda: (
+                db.query(Operation.id)
+                .filter(
+                    Operation.id == job_id,
+                    Operation.kind == expected_identity[0],
+                    Operation.repository_id == expected_identity[1],
+                    Operation.run_id == expected_identity[2],
+                )
+                .first()
+                is not None
+            ),
+        )
+        if not same:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"key": "backend.errors.restore.canOnlyCancelRunningJobs"},
+            )
         process_killed = await restore_service.cancel_restore(job_id)
 
-        job.status = "cancelled"
-        job.completed_at = datetime.now(timezone.utc)
-        job.error_message = (
+        cancelled_at = datetime.now(timezone.utc)
+        cancel_message = (
             CANCELLED_BY_USER if process_killed else CANCELLED_PROCESS_NOT_FOUND
         )
-        db.commit()
+
+        def commit_cancel():
+            changed = (
+                db.query(Operation)
+                .filter(
+                    Operation.id == job_id,
+                    Operation.kind == expected_identity[0],
+                    Operation.repository_id == expected_identity[1],
+                    Operation.run_id == expected_identity[2],
+                    Operation.status.in_(("running", "failed")),
+                )
+                .update(
+                    {
+                        Operation.status: "cancelled",
+                        Operation.completed_at: cancelled_at,
+                        Operation.error_message: cancel_message,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            if changed:
+                db.commit()
+                return
+            current = (
+                db.query(Operation.status)
+                .filter(
+                    Operation.id == job_id,
+                    Operation.kind == expected_identity[0],
+                    Operation.repository_id == expected_identity[1],
+                    Operation.run_id == expected_identity[2],
+                )
+                .scalar()
+            )
+            db.rollback()
+            if current == "cancelled":
+                return
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"key": "backend.errors.restore.canOnlyCancelRunningJobs"},
+            )
+
+        await run_transaction_off_loop(
+            db, commit_cancel, independent_worker=session_has_connection(db)
+        )
 
         logger.info(
             "Restore cancelled",
             job_id=job_id,
-            user=current_user.username,
+            user=username,
             process_killed=process_killed,
         )
         return {

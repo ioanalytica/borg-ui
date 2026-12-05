@@ -2,12 +2,13 @@
 
 import asyncio
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
-from app.database.models import Base, Operation, Repository
+from app.database.models import AgentMachine, Base, Operation, Repository
 from app.services.operations.executors import get_executor, load_default_executors
 from app.services.operations.job_facade import MaintenanceJobFacade
 from app.utils.datetime_utils import utc_now
@@ -1079,6 +1080,59 @@ async def test_compact_reads_statistics_another_session_committed(
 
     assert outcome.status == "completed"
     assert outcome.result == {"logs": False, "stats": stats}
+
+
+@pytest.mark.asyncio
+async def test_resumed_agent_verdict_uses_kept_jobs_agent(db, repository, monkeypatch):
+    from app.services.operations.executors import maintenance
+
+    old_agent = AgentMachine(
+        name="old",
+        agent_id="old",
+        token_hash="hash",
+        token_prefix="old",
+        status="online",
+    )
+    new_agent = AgentMachine(
+        name="new",
+        agent_id="new",
+        token_hash="hash",
+        token_prefix="new",
+        status="online",
+    )
+    db.add_all([old_agent, new_agent])
+    db.flush()
+    repository.executor_type = "agent"
+    repository.execution_target = "agent"
+    repository.agent_machine_id = new_agent.id
+    db.commit()
+    op = _operation(db, repository, kind="prune")
+    ctx = FakeContext(db, op)
+    ctx.resumed = True
+    seen = []
+
+    monkeypatch.setattr(
+        maintenance,
+        "kept_agent_job",
+        lambda *args: SimpleNamespace(agent_machine_id=old_agent.id),
+    )
+
+    async def finish_kept(*args):
+        op.status = "completed"
+        db.commit()
+
+    def finished(db, repository, operation, agent_machine_id):
+        seen.append(agent_machine_id)
+        return True
+
+    monkeypatch.setattr(maintenance, "_wait_on_kept_agent_job", finish_kept)
+    monkeypatch.setattr(maintenance, "_agent_finished", finished)
+
+    outcome = await maintenance.run_prune(ctx)
+
+    assert outcome.status == "completed"
+    assert outcome.settled
+    assert seen == [old_agent.id]
 
 
 @pytest.mark.asyncio
