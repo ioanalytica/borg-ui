@@ -725,9 +725,10 @@ async def test_a_borg1_archive_delete_cancel_that_gets_no_connection_is_tried_ag
     task = _start(runner, operation_id)
     try:
         await asyncio.wait_for(started.wait(), DEADLINE_SECONDS)
-        runner.cancel_requested.add(operation_id)
         held = await database.hold_every_connection()
         monkeypatch.setattr(database.engine.pool, "_timeout", 0.05)
+        # only now: the watcher's first try must find the pool empty
+        runner.cancel_requested.add(operation_id)
         try:
             await asyncio.wait_for(gave_up.wait(), DEADLINE_SECONDS)
         finally:
