@@ -1659,18 +1659,38 @@ class OperationRunner:
                     op.started_at = claimed_at
                 op.completed_at = utc_now()
                 terminal = self._terminal_of(op)
-                current_identity = (
-                    db.query(Operation.kind, Operation.repository_id, Operation.run_id)
-                    .filter(Operation.id == operation_id)
-                    .with_for_update()
-                    .first()
+                # The identity guard belongs on the write itself: SQLite does
+                # not lock a row read, and a deleted id can be reused before
+                # an ORM flush. The snapshot above survives a failed write.
+                updated = (
+                    db.query(Operation)
+                    .filter(
+                        Operation.id == operation_id,
+                        Operation.kind == kind,
+                        Operation.repository_id == repository_id,
+                        Operation.run_id == run_id,
+                    )
+                    .update(
+                        {
+                            "status": terminal.status,
+                            "result": terminal.result,
+                            "skip_reason": terminal.skip_reason,
+                            "error_message": terminal.error_message,
+                            "started_at": terminal.started_at,
+                            "completed_at": terminal.completed_at,
+                        },
+                        synchronize_session=False,
+                    )
                 )
-                if current_identity != (kind, repository_id, run_id):
+                if not updated:
                     # The old operation was deleted while this worker waited.
-                    # The matching row stays locked through the flush below.
                     superseded = True
                     db.rollback()
                     return
+                # Discard the pending ORM changes so commit cannot write them
+                # over the guarded UPDATE. The row is reloaded if follow-ups
+                # need it after the commit.
+                db.expire(op)
                 db.commit()
                 terminal_committed = True
                 # The worker must finish the successful row's chain even if

@@ -482,7 +482,7 @@ async def test_terminal_write_does_not_adopt_reused_id(database, monkeypatch, tm
 
 
 @pytest.mark.unit
-async def test_terminal_identity_read_failure_preserves_success_result(
+async def test_terminal_conditional_write_failure_preserves_success_result(
     database, monkeypatch, tmp_path
 ):
     operation_id = _running_check(database, tmp_path)
@@ -496,23 +496,23 @@ async def test_terminal_identity_read_failure_preserves_success_result(
 
     runner = _runner(database, monkeypatch, tmp_path, executor)
 
-    def fail_identity_read(conn, cursor, statement, parameters, context, executemany):
+    def fail_terminal_write(conn, cursor, statement, parameters, context, executemany):
         nonlocal failed
         if (
             armed
             and not failed
-            and statement.lstrip().upper().startswith("SELECT")
-            and "FROM OPERATIONS" in statement.upper()
+            and statement.lstrip().upper().startswith("UPDATE OPERATIONS")
+            and "run_id" in statement.lower()
         ):
             failed = True
-            raise OperationalError(statement, parameters, Exception("read failed"))
+            raise OperationalError(statement, parameters, Exception("write failed"))
 
-    event.listen(database.engine, "before_cursor_execute", fail_identity_read)
+    event.listen(database.engine, "before_cursor_execute", fail_terminal_write)
     try:
         with pytest.raises(OperationalError):
             await runner.run_operation(operation_id)
     finally:
-        event.remove(database.engine, "before_cursor_execute", fail_identity_read)
+        event.remove(database.engine, "before_cursor_execute", fail_terminal_write)
     assert failed
     assert runner.unrecorded_outcomes[operation_id].result == {"candidates": 7}
     with database.sessions() as settle:
@@ -1906,6 +1906,7 @@ async def test_successful_parent_retries_followups_when_post_commit_refresh_fail
     original_sessions = database.sessions
     armed = False
     failed = False
+    terminal_write_seen = False
 
     def sessions(**options):
         db = original_sessions(**options)
@@ -1913,21 +1914,19 @@ async def test_successful_parent_retries_followups_when_post_commit_refresh_fail
 
         def after_terminal_commit():
             nonlocal armed
-            terminal = any(
-                isinstance(row, Operation)
-                and row.id == operation_id
-                and row.status == "completed"
-                for row in db.dirty
-            )
             commit()
-            if terminal:
+            if terminal_write_seen:
                 armed = True
 
         db.commit = after_terminal_commit
         return db
 
     def fail_refresh(conn, cursor, statement, parameters, context, executemany):
-        nonlocal failed
+        nonlocal failed, terminal_write_seen
+        if statement.lstrip().upper().startswith(
+            "UPDATE OPERATIONS"
+        ) and "completed" in str(parameters):
+            terminal_write_seen = True
         if armed and not failed and statement.lstrip().upper().startswith("SELECT"):
             failed = True
             raise OperationalError(statement, parameters, Exception("refresh failed"))
