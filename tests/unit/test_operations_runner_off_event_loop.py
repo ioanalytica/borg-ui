@@ -562,17 +562,20 @@ async def test_a_cancel_during_the_verdict_turn_is_refused(
     operation_id = _running(database, tmp_path)
 
     async def service(router, job_id, **kwargs):
-        with Session(database.side) as own:
-            own.get(Operation, job_id).status = "completed"
-            own.commit()
+        return None
 
     in_the_turn = threading.Event()
     go_on = threading.Event()
     verdict = maintenance_executor._verdict
 
     def verdict_when_told(*args):
+        # The row still runs while the cancel is asked: what refuses it is
+        # the shell's mark, not the row's status.
         in_the_turn.set()
         go_on.wait(DEADLINE_SECONDS)
+        with Session(database.side) as own:
+            own.get(Operation, operation_id).status = "completed"
+            own.commit()
         return verdict(*args)
 
     monkeypatch.setattr(BorgRouter, "check", service)
@@ -704,8 +707,19 @@ async def test_a_borg1_archive_delete_cancel_that_gets_no_connection_is_tried_ag
         started.set()
         await release.wait()
 
+    gave_up = asyncio.Event()
+    check_out = maintenance_executor.check_out_off_loop
+
+    async def check_out_seen(db):
+        try:
+            await check_out(db)
+        except PoolTimeoutError:
+            gave_up.set()
+            raise
+
     monkeypatch.setattr(BorgRouter, "delete_archive", service)
     monkeypatch.setattr(maintenance_executor, "_CANCEL_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(maintenance_executor, "check_out_off_loop", check_out_seen)
     monkeypatch.setattr("app.database.database.SessionLocal", database.sessions)
     runner = OperationRunner(session_factory=database.sessions)
     task = _start(runner, operation_id)
@@ -715,7 +729,7 @@ async def test_a_borg1_archive_delete_cancel_that_gets_no_connection_is_tried_ag
         held = await database.hold_every_connection()
         monkeypatch.setattr(database.engine.pool, "_timeout", 0.05)
         try:
-            await asyncio.sleep(0.3)  # more than one try gives up
+            await asyncio.wait_for(gave_up.wait(), DEADLINE_SECONDS)
         finally:
             held.release()
         await until(
