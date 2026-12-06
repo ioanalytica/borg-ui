@@ -654,6 +654,10 @@ async def cancel_restore(
             db.rollback()
             if current == "cancelled":
                 return
+            if accepted and current in ("completed", "completed_with_warnings"):
+                # The executor resolves a request accepted while the
+                # service's successful verdict was in flight.
+                return
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"key": "backend.errors.restore.canOnlyCancelRunningJobs"},

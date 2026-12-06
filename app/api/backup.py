@@ -835,6 +835,10 @@ async def cancel_backup_job(job_id: int, current_user: User, db: Session):
                 db.rollback()
                 if current == "cancelled":
                     return
+                if accepted and current in ("completed", "completed_with_warnings"):
+                    # The accepted request raced the service verdict. The
+                    # executor settles which one happened first.
+                    return
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail={"key": "backend.errors.backup.canOnlyCancelRunningJobs"},

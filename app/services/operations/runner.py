@@ -7,7 +7,7 @@ import time
 import uuid
 import weakref
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -240,6 +240,15 @@ class OperationContext:
     def cancelled(self) -> bool:
         return self.operation_id in self._runner.cancel_requested
 
+    def cancel_arrived_after(self, completed_at: Optional[datetime]) -> bool:
+        """Whether cancellation was requested after a service's verdict."""
+        requested_at = self._runner._cancel_requested_at.get(self.operation_id)
+        if completed_at is None or requested_at is None:
+            return False
+        if completed_at.tzinfo is not None:
+            completed_at = completed_at.astimezone(timezone.utc).replace(tzinfo=None)
+        return completed_at <= requested_at
+
     async def progress(
         self,
         *,
@@ -405,6 +414,7 @@ class OperationRunner:
         # without confusing a later row that reused the numeric ID.
         self._task_identities: dict[int, tuple[str, Optional[int], Optional[str]]] = {}
         self.cancel_requested: set[int] = set()
+        self._cancel_requested_at: dict[int, datetime] = {}
         # A local claim between its commit and task registration can still
         # accept a cooperative cancel. A queued cancel in flight keeps the
         # tick from claiming the row while that request awaits the pool.
@@ -524,7 +534,12 @@ class OperationRunner:
         instead. `asyncio.gather` raises `TypeError` outright on anything
         that isn't awaitable, which would otherwise crash every shutdown
         from that point on; filter those out instead of gathering them."""
-        tasks = [t for t in self.running_tasks.values() if asyncio.isfuture(t)]
+        task_ids = {
+            task: operation_id
+            for operation_id, task in self.running_tasks.items()
+            if asyncio.isfuture(task)
+        }
+        tasks = list(task_ids)
         if not tasks:
             self._release_lease_if_idle()
             return
@@ -552,6 +567,9 @@ class OperationRunner:
                 )
                 for task in tasks:
                     if not task.done():
+                        operation_id = task_ids[task]
+                        if operation_id not in self.cancel_requested:
+                            self._detached.add(operation_id)
                         task.add_done_callback(
                             lambda finished: (
                                 finished.exception()
@@ -564,7 +582,16 @@ class OperationRunner:
             snapshot = lookup.result()
         else:
             snapshot = self._drain_snapshot(operation_ids)
-        eligible, left_to_agents = snapshot if snapshot is not None else (set(), set())
+        eligible, left_to_agents, unknown = (
+            snapshot if snapshot is not None else (set(), set(), set(operation_ids))
+        )
+        for operation_id in unknown:
+            task = self.running_tasks.get(operation_id)
+            if operation_id in self.cancel_requested:
+                continue
+            if asyncio.isfuture(task) and not task.done():
+                self._detached.add(operation_id)
+                task.cancel()
         for operation_id in left_to_agents:
             task = self.running_tasks.get(operation_id)
             if operation_id in self.cancel_requested:
@@ -582,7 +609,7 @@ class OperationRunner:
             ):
                 # This task is ours. Setting its cooperative flag needs no
                 # database read and cannot wait behind its deferral lock.
-                self.cancel_requested.add(operation_id)
+                self._mark_cancel(operation_id)
         done, pending = await asyncio.wait(
             tasks, timeout=max(0.0, deadline - time.monotonic())
         )
@@ -597,6 +624,9 @@ class OperationRunner:
             # the lease stays and expires rather than hand that over
             self._drain_timed_out = True
             for task in pending:
+                operation_id = task_ids[task]
+                if operation_id not in self.cancel_requested:
+                    self._detached.add(operation_id)
                 task.add_done_callback(
                     lambda finished: (
                         finished.exception() if not finished.cancelled() else None
@@ -921,7 +951,7 @@ class OperationRunner:
                     )
                 continue
             del self.unrecorded_outcomes[operation_id]
-            self.cancel_requested.discard(operation_id)
+            self._clear_cancel(operation_id)
             if not written or op is None:
                 continue
             recorded += 1
@@ -992,7 +1022,7 @@ class OperationRunner:
         )
         for op in changed:
             if op.status == "cancelled":
-                self.cancel_requested.discard(op.id)
+                self._clear_cancel(op.id)
             try:
                 await broadcast_operation_updated(op, db)
             except Exception as exc:  # the row is stored; the board refetches
@@ -1113,6 +1143,9 @@ class OperationRunner:
                 )
                 .all()
             )
+            queued_identities = {
+                op.id: (op.kind, op.repository_id, op.run_id) for op in queued
+            }
             now = time.time()
             lanes_held = self._lanes_held(db) if queued else set()
             for op in queued:
@@ -1161,12 +1194,19 @@ class OperationRunner:
                 # Only a row still queued is taken; otherwise it is left as
                 # whoever changed it wrote it.
                 pending_id = op.id
-                pending_identity = (op.kind, op.repository_id, op.run_id)
+                pending_identity = queued_identities[pending_id]
+                claimed_at = utc_now()
                 claimed = (
                     db.query(Operation)
-                    .filter(Operation.id == pending_id, Operation.status == "queued")
+                    .filter(
+                        Operation.id == pending_id,
+                        Operation.kind == pending_identity[0],
+                        Operation.repository_id == pending_identity[1],
+                        Operation.run_id == pending_identity[2],
+                        Operation.status == "queued",
+                    )
                     .update(
-                        {"status": "running", "started_at": utc_now()},
+                        {"status": "running", "started_at": claimed_at},
                         synchronize_session=False,
                     )
                 )
@@ -1186,13 +1226,13 @@ class OperationRunner:
                             operation_id=op.id,
                             error=str(exc),
                         )
-                    self.running_tasks[op.id] = asyncio.create_task(
+                    self.running_tasks[pending_id] = asyncio.create_task(
                         self.run_operation(
-                            op.id,
-                            kind=op.kind,
-                            repository_id=op.repository_id,
-                            run_id=op.run_id,
-                            claimed_at=op.started_at,
+                            pending_id,
+                            kind=pending_identity[0],
+                            repository_id=pending_identity[1],
+                            run_id=pending_identity[2],
+                            claimed_at=claimed_at,
                         )
                     )
                 finally:
@@ -1240,6 +1280,7 @@ class OperationRunner:
         ctx: Optional[OperationContext] = None
         deferred = False
         detached = False
+        superseded = False
         terminal_committed = False
         followups_pending = False
         terminal: Optional[_UnrecordedOutcome] = None
@@ -1284,7 +1325,7 @@ class OperationRunner:
                         != claim_identity
                     ):
                         kind = None
-                        self.cancel_requested.discard(operation_id)
+                        self._clear_cancel(operation_id)
                         raise
                     kind = loaded_claim.kind
                     repository_id = loaded_claim.repository_id
@@ -1369,7 +1410,7 @@ class OperationRunner:
                 )
             ):
                 kind = None  # not this task's row
-                self.cancel_requested.discard(operation_id)
+                self._clear_cancel(operation_id)
                 return
             kind = op.kind
             repository_id = op.repository_id
@@ -1602,7 +1643,18 @@ class OperationRunner:
                         return
 
             def commit_terminal():
-                nonlocal terminal, terminal_committed, followups_pending
+                nonlocal terminal, terminal_committed, followups_pending, superseded
+                current_identity = (
+                    db.query(Operation.kind, Operation.repository_id, Operation.run_id)
+                    .filter(Operation.id == operation_id)
+                    .first()
+                )
+                if current_identity != (kind, repository_id, run_id):
+                    # The old operation was deleted while this worker waited.
+                    # Its numeric ID may now belong to another repository.
+                    superseded = True
+                    db.rollback()
+                    return
                 if op.status == "cancelled" or (
                     operation_id in self.cancel_requested
                     and (outcome.status != "failed" or busy_error is not None)
@@ -1641,6 +1693,8 @@ class OperationRunner:
                 keep=(op,),
                 independent_worker=session_has_connection(db),
             )
+            if superseded:
+                return
             if op.status == "failed":
                 _report_failed_operation(op, failure)
             await _broadcast_updated_after_db_turn(op, db)
@@ -1689,6 +1743,7 @@ class OperationRunner:
                         and (not terminal_committed or followups_pending)
                         and not deferred
                         and not detached
+                        and not superseded
                     ):
                         # The row stays `running` without a task, or `queued`
                         # after a failed deferred cancellation. The tick
@@ -1718,8 +1773,8 @@ class OperationRunner:
                     # session fails, so a later cancel can settle the row.
                     self.running_tasks.pop(operation_id, None)
                     self._task_identities.pop(operation_id, None)
-                    if terminal_committed:
-                        self.cancel_requested.discard(operation_id)
+                    if terminal_committed or superseded:
+                        self._clear_cancel(operation_id)
                     self._detached.discard(operation_id)
                     if finalizing:
                         self._finalizing.discard(operation_id)
@@ -1755,6 +1810,15 @@ class OperationRunner:
 
     # -- cancellation ----------------------------------------------------------
 
+    def _mark_cancel(self, operation_id: int) -> None:
+        if operation_id not in self.cancel_requested:
+            self._cancel_requested_at[operation_id] = utc_now()
+        self.cancel_requested.add(operation_id)
+
+    def _clear_cancel(self, operation_id: int) -> None:
+        self.cancel_requested.discard(operation_id)
+        self._cancel_requested_at.pop(operation_id, None)
+
     def is_finalizing(self, operation_id: int) -> bool:
         """Whether this process has selected a terminal verdict for the run."""
         return operation_id in self._finalizing
@@ -1777,7 +1841,7 @@ class OperationRunner:
             if operation_id in self._pending_dispatch or (
                 task is not None and (not asyncio.isfuture(task) or not task.done())
             ):
-                self.cancel_requested.add(operation_id)
+                self._mark_cancel(operation_id)
                 return True
             return False
 
@@ -2044,18 +2108,30 @@ class OperationRunner:
 
     def _drain_snapshot(
         self, operation_ids: tuple[int, ...]
-    ) -> Optional[tuple[set[int], set[int]]]:
+    ) -> Optional[tuple[set[int], set[int], set[int]]]:
         """Read cancellable rows and live agent work in one short DB turn."""
         db = self._session()
         try:
             rows = db.query(Operation).filter(Operation.id.in_(operation_ids)).all()
             eligible = {op.id for op in rows if op.status in ("running", "queued")}
-            left_to_agents = {
-                op.id
-                for op in rows
-                if op.status == "running" and self._agent_does_the_work(db, op)
-            }
-            return eligible, left_to_agents
+            left_to_agents = set()
+            unknown = set()
+            for op in rows:
+                if op.status != "running":
+                    continue
+                try:
+                    if self._agent_does_the_work(db, op):
+                        left_to_agents.add(op.id)
+                except Exception as exc:
+                    db.rollback()
+                    unknown.add(op.id)
+                    logger.warning(
+                        "Could not classify operation for runner drain",
+                        operation_id=op.id,
+                        error=str(exc),
+                    )
+            eligible.difference_update(unknown)
+            return eligible, left_to_agents, unknown
         except Exception as exc:
             db.rollback()
             logger.warning("Could not read operations for runner drain", error=str(exc))

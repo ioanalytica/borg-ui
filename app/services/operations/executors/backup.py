@@ -816,13 +816,19 @@ def _read_backup_verdict(ctx, repository, executor: str) -> Outcome:
     # A backup its agent reported done stands, whatever a cancel accepted
     # while it ran: the archive exists, so the row says what became of it
     # (with what the post-backup hooks made of it) and its chain follows.
-    settled = (
-        executor == EXECUTOR_AGENT
-        and (
-            status in ("completed", "completed_with_warnings")
-            or failed_after_create(status, job.error_message)
+    service_finished = status in (
+        "completed",
+        "completed_with_warnings",
+    ) or failed_after_create(status, job.error_message)
+    settled = service_finished and (
+        (executor == EXECUTOR_AGENT and _agent_finished_backup(ctx.db, job))
+        or (
+            executor != EXECUTOR_AGENT
+            and ctx.cancelled()
+            and getattr(ctx, "cancel_arrived_after", lambda _at: False)(
+                operation.completed_at
+            )
         )
-        and _agent_finished_backup(ctx.db, job)
     )
     if ctx.cancelled() and not settled:
         operation.status = "cancelled"
@@ -867,7 +873,7 @@ def _read_backup_verdict(ctx, repository, executor: str) -> Outcome:
         _enqueue_post_create_chain(ctx, operation)
         operation.params = {**(operation.params or {}), POST_CREATE_CHAIN_QUEUED: True}
         ctx.db.commit()
-    return Outcome(status="failed", error_message=job.error_message)
+    return Outcome(status="failed", error_message=job.error_message, settled=settled)
 
 
 executors.register(

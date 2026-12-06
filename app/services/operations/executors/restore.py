@@ -132,14 +132,10 @@ async def run_restore(ctx) -> Outcome:
         independent_worker=session_has_connection(ctx.db),
     )
     await _checkout_hook_connection(ctx.db)
-    restore_result = (
-        "failure"
-        if ctx.cancelled()
-        else {
-            "completed": "success",
-            "completed_with_warnings": "warning",
-        }.get(status, "failure")
-    )
+    restore_result = {
+        "completed": "success",
+        "completed_with_warnings": "warning",
+    }.get(status, "failure")
     post = await run_restore_hooks(
         ctx.db,
         repository,
@@ -175,7 +171,15 @@ def _read_restore_after_service(ctx, repository, pre, kept):
         # kept even if a post-restore hook raises and rolls the session back
         ctx.db.commit()
 
-    return job, "cancelled" if ctx.cancelled() else operation.status, hooks_failed
+    status = operation.status
+    late_cancel = getattr(ctx, "cancel_arrived_after", lambda _at: False)(
+        getattr(operation, "completed_at", None)
+    )
+    if ctx.cancelled() and not (
+        status in ("completed", "completed_with_warnings") and late_cancel
+    ):
+        status = "cancelled"
+    return job, status, hooks_failed
 
 
 def _finish_restore(ctx, job, pre, post, status, hooks_failed):
@@ -196,7 +200,10 @@ def _finish_restore(ctx, job, pre, post, status, hooks_failed):
     hook_error = operation.error_message if hooks_failed else None
     ctx.db.commit()
 
-    if ctx.cancelled():
+    late_cancel = getattr(ctx, "cancel_arrived_after", lambda _at: False)(
+        getattr(operation, "completed_at", None)
+    )
+    if ctx.cancelled() and not late_cancel:
         # The cancel route killed the process and wrote `cancelled`; the
         # service's read loop may have written `failed` for the killed process
         # after that. The flag is the truth (spec 7.7): restore the verdict
@@ -231,6 +238,7 @@ def _finish_restore(ctx, job, pre, post, status, hooks_failed):
                     "nfiles": job.nfiles or 0,
                     "restored_size": job.restored_size or 0,
                 },
+                settled=True,
             ),
             hooks_failed,
             hook_error,
@@ -240,7 +248,11 @@ def _finish_restore(ctx, job, pre, post, status, hooks_failed):
     # agent that reported `canceled`) reaches the runner as a failure shape
     # with the row already saying cancelled, and the runner keeps the row.
     return (
-        Outcome(status="failed", error_message=job.error_message),
+        Outcome(
+            status="failed",
+            error_message=job.error_message,
+            settled=status in ("completed", "completed_with_warnings"),
+        ),
         hooks_failed,
         hook_error,
     )

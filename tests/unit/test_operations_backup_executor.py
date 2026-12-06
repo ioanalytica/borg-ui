@@ -13,6 +13,7 @@ from app.services.operations.backup_facade import (
     BackupJobFacade,
 )
 from app.services.operations.executors import get_executor, load_default_executors
+from app.utils.datetime_utils import utc_now
 
 
 @pytest.fixture()
@@ -171,8 +172,7 @@ async def test_run_backup_keeps_the_cancelled_verdict(db, repository, monkeypatc
 async def test_a_server_backup_that_completed_under_a_cancel_stays_cancelled(
     db, repository, monkeypatch
 ):
-    """Only a backup its agent reported done keeps its verdict under a
-    cancel; the server's own Borg is the server's to stop."""
+    """A cancel accepted before the service verdict still wins."""
     load_default_executors()
     op = _operation(db, repository)
     ctx = FakeContext(db, op)
@@ -191,6 +191,31 @@ async def test_a_server_backup_that_completed_under_a_cancel_stays_cancelled(
     assert (outcome.status, outcome.settled) == ("failed", False)
     assert db.get(Operation, op.id).status == "cancelled"
     assert db.get(Operation, op.id).error_message == CANCELLED_BY_USER
+
+
+@pytest.mark.asyncio
+async def test_server_backup_completion_precedes_late_cancel(
+    db, repository, monkeypatch
+):
+    load_default_executors()
+    op = _operation(db, repository)
+    ctx = FakeContext(db, op)
+    ctx.cancel_arrived_after = lambda completed_at: completed_at is not None
+
+    async def _execute_backup(job_id, repository_path, session, **kw):
+        job = BackupJobFacade(db, db.get(Operation, job_id))
+        job.status = "completed"
+        job.completed_at = utc_now()
+        db.commit()
+        ctx._cancelled = True
+
+    monkeypatch.setattr(
+        "app.services.backup_service.backup_service.execute_backup", _execute_backup
+    )
+    outcome = await get_executor("backup")(ctx)
+
+    assert (outcome.status, outcome.settled) == ("completed", True)
+    assert db.get(Operation, op.id).status == "completed"
 
 
 @pytest.mark.asyncio

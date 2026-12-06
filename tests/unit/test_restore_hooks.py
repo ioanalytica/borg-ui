@@ -134,7 +134,7 @@ async def test_cancel_during_post_hooks_preserves_pre_hook_notification(
 
 
 @pytest.mark.asyncio
-async def test_cancel_after_restore_verdict_selects_failure_post_hook(
+async def test_completed_restore_survives_late_cancel_before_post_hook(
     db, repository, monkeypatch, tmp_path
 ):
     import app.services.operations.executors.restore as restore_executor
@@ -145,6 +145,7 @@ async def test_cancel_after_restore_verdict_selects_failure_post_hook(
     db.commit()
     op = _operation(db, repository)
     ctx = FakeContext(db, op)
+    ctx.cancel_arrived_after = lambda completed_at: True
     monkeypatch.setattr(SERVICE, _fake_service(db))
     read_verdict = restore_executor._read_restore_after_service
 
@@ -158,9 +159,10 @@ async def test_cancel_after_restore_verdict_selects_failure_post_hook(
     )
     outcome = await get_executor("restore")(ctx)
 
-    assert outcome.status == "failed"
-    assert db.get(Operation, op.id).status == "cancelled"
-    assert _lines(out) == ["post-restore|nas-2026-09-08|/restore/target|failure|"]
+    assert outcome.status == "completed"
+    assert outcome.settled
+    assert db.get(Operation, op.id).status == "completed"
+    assert _lines(out) == ["post-restore|nas-2026-09-08|/restore/target|success|"]
 
 
 @pytest.mark.asyncio

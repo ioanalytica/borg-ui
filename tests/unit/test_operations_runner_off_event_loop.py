@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -36,7 +37,7 @@ from app.services.operations.executors.maintenance import (
     run_prune,
 )
 from app.services.restore_hooks import RestoreHookResult
-from app.services.operations.runner import OperationRunner, Outcome
+from app.services.operations.runner import OperationContext, OperationRunner, Outcome
 from tests.utils.off_loop import KINDS, POOL_SIZE, Held, a_while, databases, until
 from tests.utils.operations import seed_job_operation
 
@@ -174,6 +175,21 @@ async def test_detached_agent_task_does_not_accept_local_cancel(
 
 
 @pytest.mark.unit
+async def test_context_compares_cancel_time_with_service_completion(
+    database, monkeypatch, tmp_path
+):
+    operation_id = _running_check(database, tmp_path)
+    runner = _runner(database, monkeypatch, tmp_path, lambda ctx: None)
+    with database.sessions() as db:
+        ctx = OperationContext(runner, db, db.get(Operation, operation_id))
+        runner._mark_cancel(operation_id)
+        requested_at = runner._cancel_requested_at[operation_id]
+        assert ctx.cancel_arrived_after(requested_at - timedelta(seconds=1))
+        assert not ctx.cancel_arrived_after(requested_at + timedelta(seconds=1))
+        runner._clear_cancel(operation_id)
+
+
+@pytest.mark.unit
 async def test_drain_keeps_restore_already_completed_by_service(
     database, monkeypatch, tmp_path
 ):
@@ -190,23 +206,36 @@ async def test_drain_keeps_restore_already_completed_by_service(
         return Outcome(status="completed")
 
     runner = _runner(database, monkeypatch, tmp_path, executor, kind="restore")
+    snapshot_read = threading.Event()
+    read_snapshot = runner._drain_snapshot
+
+    def observe_snapshot(operation_ids):
+        result = read_snapshot(operation_ids)
+        snapshot_read.set()
+        return result
+
+    monkeypatch.setattr(runner, "_drain_snapshot", observe_snapshot)
     task = asyncio.create_task(runner.run_operation(operation_id))
     runner.running_tasks[operation_id] = task
     await _reached(service_finished, task)
     draining = asyncio.create_task(runner.drain(timeout=2))
     try:
+        await until(snapshot_read.is_set, "drain reads the completed restore")
         await a_while()
         assert operation_id not in runner.cancel_requested
     finally:
         release.set()
         await asyncio.gather(task, draining, return_exceptions=True)
+    await draining
+    await task
     with Session(database.side) as check:
         assert check.get(Operation, operation_id).status == "completed"
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("agent_work", [False, True])
 async def test_drain_lookup_respects_deadline_with_full_pool(
-    database, monkeypatch, tmp_path
+    database, monkeypatch, tmp_path, agent_work
 ):
     operation_id = _running_check(database, tmp_path)
     started = asyncio.Event()
@@ -218,6 +247,8 @@ async def test_drain_lookup_respects_deadline_with_full_pool(
         return Outcome()
 
     runner = _runner(database, monkeypatch, tmp_path, executor)
+    if agent_work:
+        runner._agent_work["check"] = lambda db, op: True
     task = asyncio.create_task(runner.run_operation(operation_id))
     runner.running_tasks[operation_id] = task
     await _reached(started, task)
@@ -231,6 +262,68 @@ async def test_drain_lookup_respects_deadline_with_full_pool(
         held.release()
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+    with Session(database.side) as check:
+        assert check.get(Operation, operation_id).status == "running"
+
+
+@pytest.mark.unit
+async def test_drain_classification_failure_keeps_other_local_cancel(
+    database, monkeypatch, tmp_path
+):
+    unknown_id = _running_check(database, tmp_path)
+    with Session(database.side) as seed:
+        repository = Repository(
+            name="other-local",
+            path=str(tmp_path / "other-local"),
+            encryption="none",
+            compression="lz4",
+        )
+        seed.add(repository)
+        seed.flush()
+        local = enqueue(seed, "check", repository_id=repository.id, commit=False)
+        local.status = "running"
+        local.started_at = utc_now()
+        seed.flush()
+        local_id = local.id
+        seed.commit()
+    both_started = asyncio.Event()
+    release = asyncio.Event()
+    started = set()
+
+    async def executor(ctx):
+        started.add(ctx.operation_id)
+        if started == {unknown_id, local_id}:
+            both_started.set()
+        await release.wait()
+        return Outcome()
+
+    runner = _runner(database, monkeypatch, tmp_path, executor)
+
+    def ownership(db, op):
+        if op.id == unknown_id:
+            raise RuntimeError("agent lookup unavailable")
+        return False
+
+    runner._agent_work["check"] = ownership
+    tasks = [
+        asyncio.create_task(runner.run_operation(operation_id))
+        for operation_id in (unknown_id, local_id)
+    ]
+    runner.running_tasks.update(zip((unknown_id, local_id), tasks))
+    await _reached(both_started, tasks[0])
+    draining = asyncio.create_task(runner.drain(timeout=2))
+    try:
+        await until(
+            lambda: local_id in runner.cancel_requested,
+            "unrelated local cancellation is accepted",
+        )
+    finally:
+        release.set()
+        await asyncio.gather(draining, *tasks, return_exceptions=True)
+    await draining
+    with Session(database.side) as check:
+        assert check.get(Operation, unknown_id).status == "running"
+        assert check.get(Operation, local_id).status == "cancelled"
 
 
 @pytest.mark.unit
@@ -274,6 +367,118 @@ async def test_old_dispatch_does_not_adopt_reused_running_id(
     with Session(database.side) as check:
         row = check.get(Operation, operation_id)
         assert (row.status, row.run_id) == ("running", new_run_id)
+
+
+@pytest.mark.unit
+async def test_tick_does_not_claim_reused_queued_id(database, monkeypatch, tmp_path):
+    first_id = _running_check(database, tmp_path / "first")
+    with Session(database.side) as seed:
+        repository = Repository(
+            name="second-queued-scope",
+            path=str(tmp_path / "second"),
+            encryption="none",
+            compression="lz4",
+        )
+        seed.add(repository)
+        seed.flush()
+        second = enqueue(seed, "check", repository_id=repository.id, commit=False)
+        seed.flush()
+        second_id = second.id
+        first = seed.get(Operation, first_id)
+        first.status = "queued"
+        first.started_at = None
+        seed.commit()
+
+    async def executor(ctx):
+        return Outcome()
+
+    runner = _runner(database, monkeypatch, tmp_path, executor)
+    first_broadcast = asyncio.Event()
+    release_broadcast = asyncio.Event()
+
+    async def pause_first(op, db):
+        if op.id == first_id and op.status == "running":
+            first_broadcast.set()
+            await release_broadcast.wait()
+
+    monkeypatch.setattr(runner_module, "broadcast_operation_updated", pause_first)
+    tick = asyncio.create_task(runner.tick())
+    try:
+        await _reached(first_broadcast, tick)
+        with Session(database.side) as seed:
+            seed.delete(seed.get(Operation, second_id))
+            seed.commit()
+            repository = Repository(
+                name="new-queued-scope",
+                path=str(tmp_path / "new-queued-scope"),
+                encryption="none",
+                compression="lz4",
+            )
+            seed.add(repository)
+            seed.flush()
+            replacement = enqueue(
+                seed, "check", repository_id=repository.id, commit=False
+            )
+            replacement.id = second_id
+            replacement_run_id = replacement.run_id
+            seed.commit()
+    finally:
+        release_broadcast.set()
+    assert await tick == 1
+    await asyncio.gather(*runner.running_tasks.values())
+    with Session(database.side) as check:
+        row = check.get(Operation, second_id)
+        assert (row.status, row.run_id) == ("queued", replacement_run_id)
+
+
+@pytest.mark.unit
+async def test_terminal_write_does_not_adopt_reused_id(database, monkeypatch, tmp_path):
+    operation_id = _running_check(database, tmp_path)
+
+    async def executor(ctx):
+        return Outcome(status="completed", result={"old": True})
+
+    runner = _runner(database, monkeypatch, tmp_path, executor)
+    original_turn = runner_module.run_transaction_off_loop
+    replaced = False
+    replacement_run_id = None
+
+    async def replace_before_terminal(db, work, *args, **kwargs):
+        nonlocal replaced, replacement_run_id
+        if work.__name__ == "commit_terminal" and not replaced:
+            replaced = True
+            with Session(database.side) as seed:
+                seed.delete(seed.get(Operation, operation_id))
+                seed.commit()
+                repository = Repository(
+                    name="terminal-replacement",
+                    path=str(tmp_path / "terminal-replacement"),
+                    encryption="none",
+                    compression="lz4",
+                )
+                seed.add(repository)
+                seed.flush()
+                replacement = enqueue(
+                    seed, "check", repository_id=repository.id, commit=False
+                )
+                replacement.id = operation_id
+                replacement_run_id = replacement.run_id
+                seed.commit()
+        return await original_turn(db, work, *args, **kwargs)
+
+    monkeypatch.setattr(
+        runner_module, "run_transaction_off_loop", replace_before_terminal
+    )
+    await runner.run_operation(operation_id)
+
+    assert replaced
+    with Session(database.side) as check:
+        row = check.get(Operation, operation_id)
+        assert (row.status, row.run_id, row.result) == (
+            "queued",
+            replacement_run_id,
+            None,
+        )
 
 
 @pytest.mark.unit
@@ -475,7 +680,7 @@ async def test_job_cancel_route_refuses_finalizing_local_run(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("kind", ["backup", "restore"])
-async def test_job_cancel_route_keeps_completion_during_service_wait(
+async def test_job_cancel_route_keeps_completion_after_accepted_request(
     database, monkeypatch, tmp_path, kind
 ):
     operation_id = _running_job(database, tmp_path, kind)
@@ -497,20 +702,18 @@ async def test_job_cancel_route_keeps_completion_during_service_wait(
     )
     monkeypatch.setattr(service, f"cancel_{kind}", finish_before_cancel)
     with database.sessions() as caller:
-        with pytest.raises(HTTPException) as error:
-            if kind == "backup":
-                await api.cancel_backup_job(
-                    operation_id,
-                    SimpleNamespace(role="admin", username="admin"),
-                    caller,
-                )
-            else:
-                await api.cancel_restore(
-                    operation_id,
-                    SimpleNamespace(role="admin", username="admin"),
-                    caller,
-                )
-        assert error.value.status_code == 409
+        if kind == "backup":
+            await api.cancel_backup_job(
+                operation_id,
+                SimpleNamespace(role="admin", username="admin"),
+                caller,
+            )
+        else:
+            await api.cancel_restore(
+                operation_id,
+                SimpleNamespace(role="admin", username="admin"),
+                caller,
+            )
     with Session(database.side) as check:
         assert check.get(Operation, operation_id).status == "completed"
 
@@ -1002,6 +1205,7 @@ async def test_held_connection_terminal_write_has_an_independent_worker(
         await until(
             task.done, "terminal write finishes before the held pool is released"
         )
+        task.result()
         assert held.still_held()
     finally:
         release.set()
