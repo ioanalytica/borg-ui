@@ -574,6 +574,7 @@ Rules:
   operation as finishing; from then on `request_cancel` returns `False` for
   it, the same answer as for an operation that has already ended, so no
   caller is told a cancel was accepted that the verdict then ignores. The
+  operations and archive delete cancel routes answer 409 for it. The
   mark is dropped when the operation's task ends. An operation that is
   deferred is finishing only until its row is `queued` again: a cancel
   asked in that moment is refused, the next one takes the queued row.
