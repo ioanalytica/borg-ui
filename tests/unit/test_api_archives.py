@@ -145,6 +145,7 @@ class TestArchivesResourceValidation:
             kind="delete_archive",
             params=dict(op.params or {}),
             cancelled=lambda: False,
+            cancel_decided=lambda: False,
             resumed=False,
             log=lambda line: None,
         )
@@ -207,6 +208,7 @@ class TestArchivesResourceValidation:
             kind="delete_archive",
             params=dict(op.params or {}),
             cancelled=lambda: False,
+            cancel_decided=lambda: False,
             resumed=False,
             log=lambda line: None,
         )
