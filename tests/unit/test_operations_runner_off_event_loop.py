@@ -482,6 +482,69 @@ async def test_terminal_write_does_not_adopt_reused_id(database, monkeypatch, tm
 
 
 @pytest.mark.unit
+async def test_terminal_update_does_not_overwrite_id_reused_after_verdict(
+    database, monkeypatch, tmp_path
+):
+    if database.kind != "sqlite":
+        pytest.skip("SQLite reuses deleted operation IDs without row locks")
+    operation_id = _running_check(database, tmp_path)
+    armed = False
+    replaced = False
+    replacement_run_id = None
+
+    async def executor(ctx):
+        nonlocal armed
+        armed = True
+        return Outcome(status="completed", result={"old": True})
+
+    runner = _runner(database, monkeypatch, tmp_path, executor)
+
+    def replace_before_update(
+        conn, cursor, statement, parameters, context, executemany
+    ):
+        nonlocal replaced, replacement_run_id
+        if (
+            not armed
+            or replaced
+            or not statement.lstrip().upper().startswith("UPDATE OPERATIONS")
+        ):
+            return
+        replaced = True
+        with Session(database.side) as seed:
+            seed.delete(seed.get(Operation, operation_id))
+            seed.commit()
+            repository = Repository(
+                name="terminal-write-replacement",
+                path=str(tmp_path / "terminal-write-replacement"),
+                encryption="none",
+                compression="lz4",
+            )
+            seed.add(repository)
+            seed.flush()
+            replacement = enqueue(
+                seed, "check", repository_id=repository.id, commit=False
+            )
+            replacement.id = operation_id
+            replacement_run_id = replacement.run_id
+            seed.commit()
+
+    event.listen(database.engine, "before_cursor_execute", replace_before_update)
+    try:
+        await runner.run_operation(operation_id)
+    finally:
+        event.remove(database.engine, "before_cursor_execute", replace_before_update)
+
+    assert replaced
+    with Session(database.side) as check:
+        row = check.get(Operation, operation_id)
+        assert (row.status, row.run_id, row.result) == (
+            "queued",
+            replacement_run_id,
+            None,
+        )
+
+
+@pytest.mark.unit
 async def test_terminal_conditional_write_failure_preserves_success_result(
     database, monkeypatch, tmp_path
 ):
