@@ -482,6 +482,47 @@ async def test_terminal_write_does_not_adopt_reused_id(database, monkeypatch, tm
 
 
 @pytest.mark.unit
+async def test_terminal_identity_read_failure_preserves_success_result(
+    database, monkeypatch, tmp_path
+):
+    operation_id = _running_check(database, tmp_path)
+    armed = False
+    failed = False
+
+    async def executor(ctx):
+        nonlocal armed
+        armed = True
+        return Outcome(status="completed", result={"candidates": 7})
+
+    runner = _runner(database, monkeypatch, tmp_path, executor)
+
+    def fail_identity_read(conn, cursor, statement, parameters, context, executemany):
+        nonlocal failed
+        if (
+            armed
+            and not failed
+            and statement.lstrip().upper().startswith("SELECT")
+            and "FROM OPERATIONS" in statement.upper()
+        ):
+            failed = True
+            raise OperationalError(statement, parameters, Exception("read failed"))
+
+    event.listen(database.engine, "before_cursor_execute", fail_identity_read)
+    try:
+        with pytest.raises(OperationalError):
+            await runner.run_operation(operation_id)
+    finally:
+        event.remove(database.engine, "before_cursor_execute", fail_identity_read)
+    assert failed
+    assert runner.unrecorded_outcomes[operation_id].result == {"candidates": 7}
+    with database.sessions() as settle:
+        assert await runner.record_unrecorded_outcomes(settle) == 1
+    with Session(database.side) as check:
+        row = check.get(Operation, operation_id)
+        assert (row.status, row.result) == ("completed", {"candidates": 7})
+
+
+@pytest.mark.unit
 async def test_delete_cancel_route_releases_its_connection(
     database, monkeypatch, tmp_path
 ):

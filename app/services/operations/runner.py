@@ -1644,17 +1644,6 @@ class OperationRunner:
 
             def commit_terminal():
                 nonlocal terminal, terminal_committed, followups_pending, superseded
-                current_identity = (
-                    db.query(Operation.kind, Operation.repository_id, Operation.run_id)
-                    .filter(Operation.id == operation_id)
-                    .first()
-                )
-                if current_identity != (kind, repository_id, run_id):
-                    # The old operation was deleted while this worker waited.
-                    # Its numeric ID may now belong to another repository.
-                    superseded = True
-                    db.rollback()
-                    return
                 if op.status == "cancelled" or (
                     operation_id in self.cancel_requested
                     and (outcome.status != "failed" or busy_error is not None)
@@ -1670,6 +1659,18 @@ class OperationRunner:
                     op.started_at = claimed_at
                 op.completed_at = utc_now()
                 terminal = self._terminal_of(op)
+                current_identity = (
+                    db.query(Operation.kind, Operation.repository_id, Operation.run_id)
+                    .filter(Operation.id == operation_id)
+                    .with_for_update()
+                    .first()
+                )
+                if current_identity != (kind, repository_id, run_id):
+                    # The old operation was deleted while this worker waited.
+                    # The matching row stays locked through the flush below.
+                    superseded = True
+                    db.rollback()
+                    return
                 db.commit()
                 terminal_committed = True
                 # The worker must finish the successful row's chain even if

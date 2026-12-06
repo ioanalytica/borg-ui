@@ -824,9 +824,11 @@ def _read_backup_verdict(ctx, repository, executor: str) -> Outcome:
         (executor == EXECUTOR_AGENT and _agent_finished_backup(ctx.db, job))
         or (
             executor != EXECUTOR_AGENT
-            and ctx.cancelled()
-            and getattr(ctx, "cancel_arrived_after", lambda _at: False)(
-                operation.completed_at
+            and (
+                not ctx.cancelled()
+                or getattr(ctx, "cancel_arrived_after", lambda _at: False)(
+                    operation.completed_at
+                )
             )
         )
     )

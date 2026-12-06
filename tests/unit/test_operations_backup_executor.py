@@ -113,6 +113,7 @@ async def test_run_backup_passes_params_to_the_service(db, repository, monkeypat
         "skip_hooks": True,
     }
     assert outcome.status == "completed"
+    assert outcome.settled
     assert outcome.result == {
         "archive_name": "nas-1",
         "original_size": 12,
