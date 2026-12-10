@@ -1,19 +1,19 @@
 {
-  "generatedAt": "2026-12-10T09:39:36.822Z",
+  "generatedAt": "2026-12-10T09:52:00.918Z",
   "reportUrl": "",
   "metadata": {
     "title": "PR #225 visual report",
     "commitSha": "dea34888e794",
-    "runUrl": "https://github.com/ioanalytica/borg-ui/actions/runs/48516617735"
+    "runUrl": "https://github.com/ioanalytica/borg-ui/actions/runs/48518732572"
   },
   "totals": {
     "baseline": 1558,
     "actual": 1558,
     "compared": 1558,
-    "changed": 3,
+    "changed": 1,
     "added": 0,
     "removed": 0,
-    "unchanged": 1555
+    "unchanged": 1557
   },
   "changed": [
     {
@@ -32,42 +32,6 @@
       "actual": {
         "width": 390,
         "height": 844
-      }
-    },
-    {
-      "fileName": "components-codediffview--compose-file--mobile.png",
-      "baselinePath": "images/baseline/components-codediffview--compose-file--mobile.png",
-      "actualPath": "images/actual/components-codediffview--compose-file--mobile.png",
-      "diffPath": "images/diff/components-codediffview--compose-file--mobile.png",
-      "diffPixels": 28774,
-      "totalPixels": 329160,
-      "diffRatio": 0.08741645400413173,
-      "dimensionsChanged": false,
-      "baseline": {
-        "width": 390,
-        "height": 844
-      },
-      "actual": {
-        "width": 390,
-        "height": 844
-      }
-    },
-    {
-      "fileName": "components-codediffview--identical.png",
-      "baselinePath": "images/baseline/components-codediffview--identical.png",
-      "actualPath": "images/actual/components-codediffview--identical.png",
-      "diffPath": "images/diff/components-codediffview--identical.png",
-      "diffPixels": 279966,
-      "totalPixels": 1024000,
-      "diffRatio": 0.273404296875,
-      "dimensionsChanged": false,
-      "baseline": {
-        "width": 1280,
-        "height": 800
-      },
-      "actual": {
-        "width": 1280,
-        "height": 800
       }
     }
   ],
@@ -1536,10 +1500,16 @@
       "fileName": "components-checkwarningdialog--conflicting-advanced-flags.png"
     },
     {
+      "fileName": "components-codediffview--compose-file--mobile.png"
+    },
+    {
       "fileName": "components-codediffview--compose-file.png"
     },
     {
       "fileName": "components-codediffview--identical--mobile.png"
+    },
+    {
+      "fileName": "components-codediffview--identical.png"
     },
     {
       "fileName": "components-commandpreview--borg-2-remote-path--mobile.png"
