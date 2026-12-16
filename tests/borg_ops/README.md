@@ -63,8 +63,8 @@ artifact.
 
 Every case is named `<major>-<operation>-<course>` (or `<major>-<hook>-<course>`
 for the backup hooks, `<major>-notify-check-<course>` for the notifications of a
-check), for example `borg2-prune-warning`. The run ends with a
-table of all cases per major and pytest's summary line, which counts passed,
+check, `<major>-prune-preview` for the preview of a prune), for example
+`borg2-prune-warning`. The run ends with a table of all cases per major and pytest's summary line, which counts passed,
 failed and skipped separately. No case passes without having run: Borg 2
 without a licence is a counted skip with its reason; a major whose Borg binary
 the server does not find fails, and so does a cancel case whose cancel window
@@ -75,12 +75,18 @@ does not open.
 | Operation | backup, check, compact, prune, delete |
 | Course | `success`, `warning` (Borg exit code 1), `failure` (exit code 2), `early_cancel` (while Borg is starting), `cancel_mid_run` (while Borg holds the repository lock), `second_cancel` (two cancels in a row) |
 | Backup hooks | pre and post hook from the script library: `success`, `failure`, `cancel` while the script runs (a pre hook: the backup is cancelled; a post hook: the backup is done, the cancel is refused and the hook ends by itself) |
+| Prune preview | what Borg's dry run says about every archive is in the answer, and no archive is removed |
 | Check notifications | `failure`: a check that failed sends one notification (Borg 1; a Borg 2 check sends none); `cancel`: a check the user cancelled sends none |
+
+A prune or delete that ended well has marked the backup jobs of the archives it
+removed, and no others (Borg 1; on Borg 2 the archives of a series share a name,
+so none is marked).
 
 After every cancel that is accepted a case checks the same things: the job ends `cancelled`, no
 process of the job is left, no lock of an ended process is left, the repository
-does not report the job as running, the archives are as before, and a check on
-the repository succeeds.
+does not report the job as running, the archives are as before and no
+backup job is marked as without its archive, and a check on the repository
+succeeds.
 
 ## How it is built
 
@@ -91,6 +97,7 @@ scenarios.py          the operations table and the steps the cases share
 test_operations.py    operation × course
 test_backup_hooks.py  hook × course
 test_check_notifications.py  who hears of a check that failed or was cancelled
+test_prune_preview.py  the preview of a prune lists every archive
 notifications.py      a webhook that receives the server's notifications
 control.py            tells a Borg command to hold or to end with an exit code
 borg_shim/            the part of that which runs inside Borg
@@ -101,9 +108,9 @@ conftest.py           fixtures, licence import, result table
 `BorgDriver` and run once per major. A driver holds only what differs: the
 routes (`/api/repositories/…`, `/api/backup/…`, `/api/archives/…` against
 `/api/v2/…`), how an archive is addressed (name against id), where Borg keeps
-its locks, whether a failed check sends a notification, and whether the server
-can run the major. Do not add a second test
-file or a `_v2` helper for a major: add to the driver interface, or add a case.
+its locks, whether a failed check sends a notification, whether a backup job
+is marked when its archive is removed, and whether the server can run the
+major. Do not add a second test file or a `_v2` helper for a major: add to the driver interface, or add a case.
 
 **A cancel window that does not depend on speed.** The server gets `borg` and
 `borg2` shims first on its `PATH`. They run the real Borg with
