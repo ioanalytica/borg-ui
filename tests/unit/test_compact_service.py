@@ -252,10 +252,14 @@ async def test_borg_is_ended_when_its_pid_cannot_be_stored(compacts, monkeypatch
     """A job that reads `failed` must not leave a Borg behind that holds the
     repository."""
 
-    def start_time(pid):
-        raise RuntimeError("the row is gone")
+    commit = module.commit_with_retry
 
-    monkeypatch.setattr(module, "get_process_start_time", start_time)
+    async def fail_to_store_the_pid(db, **kwargs):
+        if kwargs["action"] == "compact_store_pid":
+            raise RuntimeError("the row is gone")
+        await commit(db, **kwargs)
+
+    monkeypatch.setattr(module, "commit_with_retry", fail_to_store_the_pid)
     job_id, task = compacts.run("time.sleep(60)")
     await ended(task, "the compact ends")
 

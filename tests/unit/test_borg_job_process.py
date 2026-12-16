@@ -148,6 +148,7 @@ def handles_sigterm_at_once(run, monkeypatch):
 
     async def start_and_wait(*args, **kwargs):
         process = await start(*args, **kwargs)
+        run.process = process
         await until(run.ready.exists, "the child is ready")
         return process
 
