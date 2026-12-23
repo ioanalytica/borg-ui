@@ -278,6 +278,15 @@ def test_names_listed_alike_are_each_compared(tmp_path, unshown, lost):
 
 
 @pytest.mark.unit
+def test_two_names_listed_alike_need_two_restored_files(tmp_path):
+    (tmp_path / "name-?").write_bytes(b"same")
+    listing = [_item("name-?", b"same"), _item("name-?", b"same")]
+    result = compare_restored_probe_paths(listing, ["."], tmp_path)
+    assert result.missing == ["name-?"]
+    assert result.files == 1
+
+
+@pytest.mark.unit
 def test_a_file_listed_exactly_stands_for_no_other_name(tmp_path, unshown):
     """Borg 2 lists the bytes of a name, beside a literal `?` that is lost."""
     (tmp_path / unshown(0)).write_bytes(b"same")

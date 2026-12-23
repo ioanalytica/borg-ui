@@ -23,6 +23,7 @@ import os
 import posixpath
 import re
 import threading
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -145,6 +146,15 @@ def link_sources_to_resolve(items: list[dict]) -> list[str]:
     return sorted({item["source"] for item in items if _is_link(item)} - listed)
 
 
+def source_pattern(source: str) -> str:
+    """Names exactly one original for a listing: `pf:` keeps a name starting
+    with `-` from being an option. A `?` may stand for a byte that is not
+    UTF-8, so it matches any character."""
+    if "?" not in source:
+        return f"pf:{source}"
+    return "re:^" + re.escape(source).replace(r"\?", ".") + "$"
+
+
 def _sha256(path: Path, stop: threading.Event) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -248,6 +258,11 @@ def compare_restored_probe_paths(
         item["path"]: item for item in [*items, *(masters or [])] if item.get("sha256")
     }
     inside: dict[Path, bool] = {}
+    # Names listed alike need a restored path each, also where all but one
+    # were lost.
+    for path, count in Counter(item["path"] for item in items).items():
+        if count > 1 and "?" in path:
+            unlisted.setdefault(path, [])
     # Borg 2 lists such a path exactly: it is that item's alone.
     exact = {root / item["path"] for item in items} if unlisted else set()
     for path, candidates in unlisted.items():

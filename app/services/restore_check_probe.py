@@ -16,6 +16,7 @@ import json
 import os
 import posixpath
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -227,6 +228,11 @@ def compare_restored_probe_paths(
     content = {
         item["path"]: item for item in [*items, *(masters or [])] if item.get("sha256")
     }
+    # Names listed alike need a restored path each, also where all but one
+    # were lost.
+    for path, count in Counter(item["path"] for item in items).items():
+        if count > 1 and "?" in path:
+            unlisted.setdefault(path, [])
     # Borg 2 lists such a path exactly: it is that item's alone.
     exact = {root / item["path"] for item in items} if unlisted else set()
     for path, candidates in unlisted.items():

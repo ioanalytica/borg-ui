@@ -64,6 +64,7 @@ from agent.borg_ui_agent.restore_probe import (
     is_pattern,
     link_sources_to_resolve,
     parse_archive_items,
+    source_pattern,
 )
 
 
@@ -3076,7 +3077,7 @@ def _verify_probe_hashes(
         masters: list[dict] = []
         # Borg 1 hard links whose original is outside the probe paths: the
         # original carries the size and digest.
-        sources = [f"pf:{source}" for source in link_sources_to_resolve(items)]
+        sources = [source_pattern(source) for source in link_sources_to_resolve(items)]
         for start in range(0, len(sources), PROBE_SOURCES_PER_LISTING):
             masters += list_items(sources[start : start + PROBE_SOURCES_PER_LISTING])
         # One listing cannot tell which pattern matched what: beside other

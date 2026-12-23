@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import threading
@@ -263,6 +264,29 @@ def test_hard_link_originals_are_listed_in_batches(run_check, monkeypatch):
     )
     assert client.completed["verification"]["status"] == "verified"
     assert len(calls) == 4
+
+
+@pytest.mark.unit
+def test_two_names_listed_alike_need_two_restored_files(tmp_path):
+    from agent.borg_ui_agent.restore_probe import compare_restored_probe_paths
+
+    (tmp_path / "name-?").write_bytes(b"same")
+    listing = [_item("name-?", b"same"), _item("name-?", b"same")]
+    result = compare_restored_probe_paths(listing, ["."], tmp_path)
+    assert result.missing == ["name-?"]
+    assert result.files == 1
+
+
+@pytest.mark.unit
+def test_an_original_whose_name_is_not_utf8_is_matched():
+    from agent.borg_ui_agent.restore_probe import source_pattern
+
+    assert source_pattern("a/-b*c") == "pf:a/-b*c"
+    pattern = source_pattern("a/b*c.?")
+    assert pattern.startswith("re:")
+    assert re.search(pattern[3:], os.fsdecode(b"a/b*c.\xff"))
+    assert not re.search(pattern[3:], "a/bxc.y")
+    assert not re.search(pattern[3:], "x/a/b*c.y")
 
 
 @pytest.mark.unit
