@@ -320,7 +320,9 @@ operation's `result.probe_verification` keeps `files`, `bytes`, `missing`,
   (named `pf:<path>`, so a name starting with `-` is no option). A link
   whose original is not found fails.
 - **Names that are not UTF-8**: Borg 2 gives the exact bytes in `path_b64`,
-  which is read instead of `path`.
+  which is read instead of `path`. Borg 1 only writes `?` for each byte it
+  cannot show: the restored tree is searched for the names that read so, and
+  each listed item takes one of them.
 - **Hashing runs in a worker thread**, so a large probe does not stall the
   API on the event loop.
 - **Full-archive mode is not hashed**: it already reads every item, and a

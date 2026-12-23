@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 import os
@@ -47,19 +48,59 @@ def is_pattern(probe: str) -> bool:
     return bool(_PATTERN_STYLE.match(probe))
 
 
-def _make_readable(root: Path) -> None:
+def _add_mode(path: str, bits: int) -> None:
+    # Only where a bit is missing: a file restored as immutable refuses any
+    # chmod. One that stays closed is found when it is read.
+    mode = os.stat(path).st_mode
+    if mode & bits != bits:
+        with contextlib.suppress(PermissionError):
+            os.chmod(path, mode | bits)
+
+
+def _make_readable(root: Path) -> dict[str, list[Path]]:
     """Extract keeps the archived modes, so a file can come back mode 000.
     The restore directory is disposable: its directories are opened and its
-    files made readable so their content can still be compared."""
+    files made readable so their content can still be compared.
+
+    Returns the restored paths that are not UTF-8 under the name a Borg 1
+    listing gives them, which has a `?` for each byte it cannot show."""
+    unlisted: dict[str, list[Path]] = {}
     for dirpath, dirnames, filenames in os.walk(root):
-        for name in dirnames:
-            path = os.path.join(dirpath, name)
-            if not os.path.islink(path):
-                os.chmod(path, os.stat(path).st_mode | 0o700)
-        for name in filenames:
-            path = os.path.join(dirpath, name)
-            if not os.path.islink(path):
-                os.chmod(path, os.stat(path).st_mode | 0o400)
+        for names, bits in ((dirnames, 0o700), (filenames, 0o400)):
+            for name in names:
+                path = os.path.join(dirpath, name)
+                if not os.path.islink(path):
+                    _add_mode(path, bits)
+                relative = path[len(str(root)) + 1 :]
+                listed = _printable(relative)
+                if listed != relative:
+                    unlisted.setdefault(listed, []).append(Path(path))
+    return unlisted
+
+
+def _holds(target: Path, item: dict) -> bool:
+    """Whether `target` is a file with the size and digest of `item`."""
+    return (
+        not target.is_symlink()
+        and target.is_file()
+        and target.stat().st_size == int(item.get("size") or 0)
+        and _sha256(target) == item.get("sha256")
+    )
+
+
+def _take(candidates: list[Path], item: dict | None) -> Path:
+    """Takes the restored path that is `item` out of those its listed name
+    can mean, so that no other item is compared with it too; the first one
+    where none is."""
+    has_content = item is not None and bool(item.get("sha256"))
+    for index, candidate in enumerate(candidates):
+        if has_content:
+            fits = _holds(candidate, item)
+        else:
+            fits = candidate.is_symlink() or not candidate.is_file()
+        if fits:
+            return candidates.pop(index)
+    return candidates.pop(0)
 
 
 def _literal(probe: str) -> str | None:
@@ -93,6 +134,11 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def _printable(line: str) -> str:
+    """A name that is not UTF-8 holds surrogates, which no report can carry."""
+    return line.encode("utf-8", "replace").decode("utf-8")
+
+
 def _under(path: str, probe: str) -> bool:
     return not probe or path == probe or path.startswith(probe + "/")
 
@@ -107,11 +153,12 @@ class ProbeComparison:
 
     @property
     def problems(self) -> list[str]:
-        return [
+        lines = [
             *(f"Not in the archive: {p}" for p in self.absent_paths),
             *(f"Missing after restore: {p}" for p in self.missing),
             *(f"Content differs from the archive: {p}" for p in self.mismatched),
         ]
+        return [_printable(line) for line in lines]
 
     def summary(self) -> dict:
         return {
@@ -163,7 +210,7 @@ def compare_restored_probe_paths(
     `unmatched_patterns` the pattern-style probes a listing of their own found
     nothing for (None: the probe is the only one, judged by `items`)."""
     root = Path(restore_dir)
-    _make_readable(root)
+    unlisted = _make_readable(root)
     result = ProbeComparison()
     for probe in probe_paths:
         literal = _literal(probe)
@@ -180,27 +227,26 @@ def compare_restored_probe_paths(
     content = {
         item["path"]: item for item in [*items, *(masters or [])] if item.get("sha256")
     }
+    for path, candidates in unlisted.items():
+        if os.path.lexists(root / path):
+            candidates.insert(0, root / path)
     for item in items:
         path = item["path"]
+        expected_item = content.get(item["source"]) if _is_link(item) else item
         target = root / path
-        if not target.is_symlink() and not target.exists():
+        if unlisted.get(path):
+            target = _take(unlisted[path], expected_item)
+        elif path in unlisted or not os.path.lexists(target):
             result.missing.append(path)
             continue
-        expected_item = content.get(item["source"]) if _is_link(item) else item
         if expected_item is None:
             # a hard link whose original is not in the archive's listing
             result.mismatched.append(path)
             continue
-        expected = expected_item.get("sha256")
-        if not expected:
+        if not expected_item.get("sha256"):
             continue  # a directory, link or device: present is all it can be
-        size = int(expected_item.get("size") or 0)
         result.files += 1
-        result.bytes += size
-        if (
-            not target.is_file()
-            or target.stat().st_size != size
-            or _sha256(target) != expected
-        ):
+        result.bytes += int(expected_item.get("size") or 0)
+        if not _holds(target, expected_item):
             result.mismatched.append(path)
     return result

@@ -228,3 +228,71 @@ def test_restored_files_without_read_permission_are_still_compared(tmp_path):
     finally:
         (tmp_path / "d").chmod(0o700)
     assert result.problems == [] and result.files == 1
+
+
+@pytest.fixture(params=["bytes", "stand-in"])
+def unshown(request, monkeypatch):
+    """A name whose last character a Borg 1 listing gives as `?`. APFS takes
+    only UTF-8, so the stand-in runs everywhere and the bytes on Linux."""
+    from app.services import restore_check_probe
+
+    if request.param == "bytes":
+        if sys.platform == "darwin":
+            pytest.skip("APFS refuses names that are not UTF-8")
+        return lambda number: os.fsdecode(b"name-" + bytes([0xF0 + number]))
+    monkeypatch.setattr(
+        restore_check_probe,
+        "_printable",
+        lambda line: line.replace("x", "?").replace("y", "?"),
+        raising=False,
+    )
+    return lambda number: "name-" + "xy"[number]
+
+
+@pytest.mark.unit
+def test_a_borg1_name_that_is_not_utf8_is_found(tmp_path, unshown):
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc" / unshown(0)).write_bytes(b"first")
+    listing = [_item("etc", kind="d"), _item("etc/name-?", b"first")]
+    assert compare_restored_probe_paths(listing, ["etc"], tmp_path).problems == []
+
+    (tmp_path / "etc" / unshown(0)).write_bytes(b"wrong")
+    result = compare_restored_probe_paths(listing, ["etc"], tmp_path)
+    assert result.mismatched == ["etc/name-?"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("lost", [None, "literal", 0, 1])
+def test_names_listed_alike_are_each_compared(tmp_path, unshown, lost):
+    """No restored file stands for two listed ones."""
+    names = {"literal": "name-?", 0: unshown(0), 1: unshown(1)}
+    contents = {"literal": b"same", 0: b"same", 1: b"other"}
+    (tmp_path / "etc").mkdir()
+    for key, name in names.items():
+        if key != lost:
+            (tmp_path / "etc" / name).write_bytes(contents[key])
+    listing = [_item("etc/name-?", content) for content in contents.values()]
+    result = compare_restored_probe_paths(listing, ["etc"], tmp_path)
+    assert bool(result.problems) is (lost is not None)
+    assert len(result.missing) == (0 if lost is None else 1)
+
+
+@pytest.mark.unit
+def test_a_readable_file_that_refuses_a_chmod_is_compared(restored, monkeypatch):
+    """Borg restores the immutable flag, and such a file refuses any chmod."""
+
+    def refuse(*_args, **_kwargs):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "chmod", refuse)
+    result = compare_restored_probe_paths(_archive(), ["etc"], restored)
+    assert result.problems == []
+
+
+@pytest.mark.unit
+def test_problem_lines_can_be_written_to_the_log(tmp_path):
+    """Borg 2 gives the exact bytes of a name, which UTF-8 cannot hold."""
+    name = os.fsdecode(b"etc/a\xff")
+    result = compare_restored_probe_paths([_item(name, b"x")], ["etc"], tmp_path)
+    assert result.missing == [name]
+    "\n".join(result.log_lines()).encode("utf-8")
