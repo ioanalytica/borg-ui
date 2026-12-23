@@ -278,6 +278,17 @@ def test_names_listed_alike_are_each_compared(tmp_path, unshown, lost):
 
 
 @pytest.mark.unit
+def test_a_file_listed_exactly_stands_for_no_other_name(tmp_path, unshown):
+    """Borg 2 lists the bytes of a name, beside a literal `?` that is lost."""
+    (tmp_path / unshown(0)).write_bytes(b"same")
+    listing = [_item(unshown(0), b"same"), _item("name-?", b"same")]
+    for items in (listing, listing[::-1]):
+        result = compare_restored_probe_paths(items, ["."], tmp_path)
+        assert result.missing == ["name-?"]
+        assert result.files == 1
+
+
+@pytest.mark.unit
 def test_a_readable_file_that_refuses_a_chmod_is_compared(restored, monkeypatch):
     """Borg restores the immutable flag, and such a file refuses any chmod."""
 

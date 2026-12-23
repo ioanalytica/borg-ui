@@ -266,6 +266,19 @@ def test_hard_link_originals_are_listed_in_batches(run_check, monkeypatch):
 
 
 @pytest.mark.unit
+def test_a_file_listed_exactly_stands_for_no_other_name(tmp_path, unshown):
+    """Borg 2 lists the bytes of a name, beside a literal `?` that is lost."""
+    from agent.borg_ui_agent.restore_probe import compare_restored_probe_paths
+
+    (tmp_path / unshown(0)).write_bytes(b"same")
+    listing = [_item(unshown(0), b"same"), _item("name-?", b"same")]
+    for items in (listing, listing[::-1]):
+        result = compare_restored_probe_paths(items, ["."], tmp_path)
+        assert result.missing == ["name-?"]
+        assert result.files == 1
+
+
+@pytest.mark.unit
 def test_a_readable_file_that_refuses_a_chmod_is_compared(tmp_path, monkeypatch):
     """Borg restores the immutable flag, and such a file refuses any chmod."""
     from agent.borg_ui_agent import restore_probe

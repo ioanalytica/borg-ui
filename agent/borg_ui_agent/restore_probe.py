@@ -248,7 +248,10 @@ def compare_restored_probe_paths(
         item["path"]: item for item in [*items, *(masters or [])] if item.get("sha256")
     }
     inside: dict[Path, bool] = {}
+    # Borg 2 lists such a path exactly: it is that item's alone.
+    exact = {root / item["path"] for item in items} if unlisted else set()
     for path, candidates in unlisted.items():
+        candidates[:] = [found for found in candidates if found not in exact]
         if os.path.lexists(root / path):
             candidates.insert(0, root / path)
     for item in items:
