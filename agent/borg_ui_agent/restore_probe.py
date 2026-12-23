@@ -94,13 +94,14 @@ def _make_readable(root: Path, stop: threading.Event) -> dict[str, list[Path]]:
     return unlisted
 
 
-def _holds(target: Path, items: list[dict], stop: threading.Event) -> bool:
-    """Whether `target` is a file with the size and digest of one of `items`."""
+def _match(target: Path, items: list[dict], stop: threading.Event) -> dict | None:
+    """The one of `items` whose size and digest the file `target` has."""
     if target.is_symlink() or not target.is_file():
-        return False
+        return None
     size = target.stat().st_size
-    digests = {i.get("sha256") for i in items if int(i.get("size") or 0) == size}
-    return bool(digests) and _sha256(target, stop) in digests
+    items = [item for item in items if int(item.get("size") or 0) == size]
+    digest = _sha256(target, stop) if items else None
+    return next((item for item in items if item.get("sha256") == digest), None)
 
 
 def _take(
@@ -111,7 +112,7 @@ def _take(
     has_content = any(item.get("sha256") for item in expected)
     for index, candidate in enumerate(candidates):
         if has_content:
-            fits = _holds(candidate, expected, stop)
+            fits = _match(candidate, expected, stop) is not None
         else:
             fits = candidate.is_symlink() or not candidate.is_file()
         if fits:
@@ -262,6 +263,7 @@ def compare_restored_probe_paths(
     inside: dict[Path, bool] = {}
     # Overlapping sources list one file twice: an equal item shares its path.
     taken: dict[tuple, Path] = {}
+    counted: set[str] = set()
     # Borg 2 lists such a path exactly: it is that item's alone.
     exact = {root / item["path"] for item in items} if unlisted else set()
     for path, candidates in unlisted.items():
@@ -305,8 +307,11 @@ def compare_restored_probe_paths(
             continue
         if not expected[0].get("sha256"):
             continue  # a directory, link or device: present is all it can be
-        result.files += 1
-        result.bytes += int(expected[0].get("size") or 0)
-        if not _holds(target, expected, stop):
+        match = _match(target, expected, stop)
+        if str(target) not in counted:
+            counted.add(str(target))
+            result.files += 1
+            result.bytes += int((match or expected[0]).get("size") or 0)
+        if match is None:
             result.mismatched.append(path)
     return result

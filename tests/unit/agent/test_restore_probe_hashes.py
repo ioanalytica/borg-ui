@@ -283,9 +283,12 @@ def test_a_file_listed_twice_is_one_restored_file(tmp_path, unshown):
 
     for name in ("page?a=1", unshown(0)):
         (tmp_path / name).write_bytes(b"same")
-    listing = [_item("page?a=1", b"same"), _item("name-?", b"same")] * 2
+    (tmp_path / "plain").write_bytes(b"same")
+    names = ("page?a=1", "name-?", "plain")
+    listing = [_item(name, b"same") for name in names] * 2
     result = compare_restored_probe_paths(listing, ["."], tmp_path)
     assert result.problems == []
+    assert (result.files, result.bytes) == (3, 12)
 
 
 @pytest.mark.unit
@@ -295,10 +298,11 @@ def test_a_hard_link_matches_either_original_listed_alike(tmp_path):
     for name in ("name-?", "link"):
         (tmp_path / name).write_bytes(b"first")
     link = _item("link") | {"type": "h", "size": 0, "sha256": "", "source": "name-?"}
-    originals = [_item("name-?", b"first"), _item("name-?", b"other")]
+    originals = [_item("name-?", b"first"), _item("name-?", b"longer")]
     for masters in (originals, originals[::-1]):
         result = compare_restored_probe_paths([link], ["link"], tmp_path, masters)
         assert result.problems == []
+        assert result.bytes == 5
 
     (tmp_path / "link").write_bytes(b"wrong")
     result = compare_restored_probe_paths([link], ["link"], tmp_path, originals)
