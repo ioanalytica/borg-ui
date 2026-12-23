@@ -2,8 +2,9 @@
 
 Mirror of app/services/restore_check_probe.py, which this package cannot
 import; a change there belongs here too. Beyond the server's copy it can be
-stopped while it hashes, keeps only the listing's fields it needs, and reads
-nothing outside the restore directory.
+stopped while it hashes, keeps only the listing's fields it needs, finds
+names that a Borg 1 listing cannot show, and reads nothing outside the restore
+directory.
 
 The archive's own listing (`borg list --json-lines --format {size}{sha256}`)
 is the manifest: every item under a probe path must be in the restore
@@ -70,21 +71,52 @@ def _add_mode(path: str, bits: int) -> None:
             os.chmod(path, mode | bits)
 
 
-def _make_readable(root: Path, stop: threading.Event) -> None:
+def _make_readable(root: Path, stop: threading.Event) -> dict[str, list[Path]]:
     """Extract keeps the archived modes, so a file can come back mode 000.
     The restore directory is disposable: its directories are opened and its
-    files made readable so their content can still be compared."""
+    files made readable so their content can still be compared.
+
+    Returns the restored paths that are not UTF-8 under the name a Borg 1
+    listing gives them, which has a `?` for each byte it cannot show."""
+    unlisted: dict[str, list[Path]] = {}
     for dirpath, dirnames, filenames in os.walk(root):
-        if stop.is_set():
-            raise ComparisonStopped
-        for name in dirnames:
-            path = os.path.join(dirpath, name)
-            if not os.path.islink(path):
-                _add_mode(path, 0o700)
-        for name in filenames:
-            path = os.path.join(dirpath, name)
-            if not os.path.islink(path):
-                _add_mode(path, 0o400)
+        for names, bits in ((dirnames, 0o700), (filenames, 0o400)):
+            for name in names:
+                if stop.is_set():
+                    raise ComparisonStopped
+                path = os.path.join(dirpath, name)
+                if not os.path.islink(path):
+                    _add_mode(path, bits)
+                relative = path[len(str(root)) + 1 :]
+                listed = _printable(relative)
+                if listed != relative:
+                    unlisted.setdefault(listed, []).append(Path(path))
+    return unlisted
+
+
+def _holds(target: Path, item: dict, stop: threading.Event) -> bool:
+    """Whether `target` is a file with the size and digest of `item`."""
+    return (
+        not target.is_symlink()
+        and target.is_file()
+        and target.stat().st_size == int(item.get("size") or 0)
+        and _sha256(target, stop) == item.get("sha256")
+    )
+
+
+def _take(candidates: list[Path], item: dict | None, stop: threading.Event) -> Path:
+    """Takes the restored path that is `item` out of those its listed name
+    can mean, so that no other item is compared with it too; the first one
+    where none is."""
+    has_content = item is not None and bool(item.get("sha256"))
+    for index, candidate in enumerate(candidates):
+        if has_content:
+            fits = _holds(candidate, item, stop)
+        else:
+            fits = candidate.is_symlink() or not candidate.is_file()
+        if fits:
+            return candidates.pop(index)
+    return candidates.pop(0)
 
 
 def _literal(probe: str) -> str | None:
@@ -198,7 +230,7 @@ def compare_restored_probe_paths(
     `stop` ends the comparison with ComparisonStopped."""
     stop = stop or threading.Event()
     root = Path(restore_dir).resolve()
-    _make_readable(root, stop)
+    unlisted = _make_readable(root, stop)
     result = ProbeComparison()
     for probe in probe_paths:
         literal = _literal(probe)
@@ -216,10 +248,14 @@ def compare_restored_probe_paths(
         item["path"]: item for item in [*items, *(masters or [])] if item.get("sha256")
     }
     inside: dict[Path, bool] = {}
+    for path, candidates in unlisted.items():
+        if os.path.lexists(root / path):
+            candidates.insert(0, root / path)
     for item in items:
         if stop.is_set():
             raise ComparisonStopped
         path = item["path"]
+        expected_item = content.get(item["source"]) if _is_link(item) else item
         target = root / path
         parent = target.parent
         if parent not in inside:
@@ -228,25 +264,19 @@ def compare_restored_probe_paths(
         if target != root and not inside[parent]:
             result.missing.append(path)
             continue
-        if not target.is_symlink() and not target.exists():
+        if unlisted.get(path):
+            target = _take(unlisted[path], expected_item, stop)
+        elif path in unlisted or not os.path.lexists(target):
             result.missing.append(path)
             continue
-        expected_item = content.get(item["source"]) if _is_link(item) else item
         if expected_item is None:
             # a hard link whose original is not in the archive's listing
             result.mismatched.append(path)
             continue
-        expected = expected_item.get("sha256")
-        if not expected:
+        if not expected_item.get("sha256"):
             continue  # a directory, link or device: present is all it can be
-        size = int(expected_item.get("size") or 0)
         result.files += 1
-        result.bytes += size
-        if (
-            target.is_symlink()
-            or not target.is_file()
-            or target.stat().st_size != size
-            or _sha256(target, stop) != expected
-        ):
+        result.bytes += int(expected_item.get("size") or 0)
+        if not _holds(target, expected_item, stop):
             result.mismatched.append(path)
     return result

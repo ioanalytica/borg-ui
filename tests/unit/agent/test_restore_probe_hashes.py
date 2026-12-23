@@ -284,6 +284,68 @@ def test_a_readable_file_that_refuses_a_chmod_is_compared(tmp_path, monkeypatch)
     assert result.files == 1
 
 
+@pytest.fixture(params=["bytes", "stand-in"])
+def unshown(request, monkeypatch):
+    """A name whose last character a Borg 1 listing gives as `?`. APFS takes
+    only UTF-8, so the stand-in runs everywhere and the bytes on Linux."""
+    from agent.borg_ui_agent import restore_probe
+
+    if request.param == "bytes":
+        if sys.platform == "darwin":
+            pytest.skip("APFS refuses names that are not UTF-8")
+        return lambda number: os.fsdecode(b"name-" + bytes([0xF0 + number]))
+    monkeypatch.setattr(
+        restore_probe,
+        "_printable",
+        lambda line: line.replace("x", "?").replace("y", "?"),
+    )
+    return lambda number: "name-" + "xy"[number]
+
+
+@pytest.mark.unit
+def test_a_borg1_name_that_is_not_utf8_is_found(tmp_path, unshown):
+    from agent.borg_ui_agent.restore_probe import compare_restored_probe_paths
+
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc" / unshown(0)).write_bytes(b"first")
+    listing = [_item("etc"), _item("etc/name-?", b"first")]
+    assert compare_restored_probe_paths(listing, ["etc"], tmp_path).problems == []
+
+    (tmp_path / "etc" / unshown(0)).write_bytes(b"wrong")
+    result = compare_restored_probe_paths(listing, ["etc"], tmp_path)
+    assert result.mismatched == ["etc/name-?"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("lost", [None, "literal", 0, 1])
+def test_names_listed_alike_are_each_compared(tmp_path, unshown, lost):
+    """No restored file stands for two listed ones."""
+    from agent.borg_ui_agent.restore_probe import compare_restored_probe_paths
+
+    names = {"literal": "name-?", 0: unshown(0), 1: unshown(1)}
+    contents = {"literal": b"same", 0: b"same", 1: b"other"}
+    (tmp_path / "etc").mkdir()
+    for key, name in names.items():
+        if key != lost:
+            (tmp_path / "etc" / name).write_bytes(contents[key])
+    listing = [_item("etc/name-?", content) for content in contents.values()]
+    result = compare_restored_probe_paths(listing, ["etc"], tmp_path)
+    assert bool(result.problems) is (lost is not None)
+    assert len(result.missing) == (0 if lost is None else 1)
+
+
+@pytest.mark.unit
+def test_a_directory_whose_name_is_not_utf8_is_descended(tmp_path, unshown):
+    from agent.borg_ui_agent.restore_probe import compare_restored_probe_paths
+
+    (tmp_path / unshown(0)).mkdir()
+    (tmp_path / unshown(0) / "file").write_bytes(b"content")
+    listing = [_item("name-?"), _item("name-?/file", b"content")]
+    result = compare_restored_probe_paths(listing, ["name-?"], tmp_path)
+    assert result.problems == []
+    assert result.files == 1
+
+
 @pytest.mark.unit
 def test_a_stop_ends_the_preparation_too(tmp_path):
     from agent.borg_ui_agent.restore_probe import (

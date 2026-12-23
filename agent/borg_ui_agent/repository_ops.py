@@ -10,6 +10,7 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -3069,7 +3070,8 @@ def _verify_probe_hashes(
     try:
         paths = _restore_paths(verify_spec)
         # Borg 1 gives the restore root the mode of an archived `.` directory.
-        os.chmod(target_dir, 0o700)
+        if stat.S_IMODE(os.stat(target_dir).st_mode) != 0o700:
+            os.chmod(target_dir, 0o700)
         items = list_items(paths)
         masters: list[dict] = []
         # Borg 1 hard links whose original is outside the probe paths: the
