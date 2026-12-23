@@ -23,7 +23,6 @@ import os
 import posixpath
 import re
 import threading
-from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -95,29 +94,29 @@ def _make_readable(root: Path, stop: threading.Event) -> dict[str, list[Path]]:
     return unlisted
 
 
-def _holds(target: Path, item: dict, stop: threading.Event) -> bool:
-    """Whether `target` is a file with the size and digest of `item`."""
-    return (
-        not target.is_symlink()
-        and target.is_file()
-        and target.stat().st_size == int(item.get("size") or 0)
-        and _sha256(target, stop) == item.get("sha256")
-    )
+def _holds(target: Path, items: list[dict], stop: threading.Event) -> bool:
+    """Whether `target` is a file with the size and digest of one of `items`."""
+    if target.is_symlink() or not target.is_file():
+        return False
+    size = target.stat().st_size
+    digests = {i.get("sha256") for i in items if int(i.get("size") or 0) == size}
+    return bool(digests) and _sha256(target, stop) in digests
 
 
-def _take(candidates: list[Path], item: dict | None, stop: threading.Event) -> Path:
-    """Takes the restored path that is `item` out of those its listed name
-    can mean, so that no other item is compared with it too; the first one
-    where none is."""
-    has_content = item is not None and bool(item.get("sha256"))
+def _take(
+    candidates: list[Path], expected: list[dict], stop: threading.Event
+) -> Path | None:
+    """Takes the restored path that is `expected` out of those its listed name
+    can mean, so that no other content is compared with it too."""
+    has_content = any(item.get("sha256") for item in expected)
     for index, candidate in enumerate(candidates):
         if has_content:
-            fits = _holds(candidate, item, stop)
+            fits = _holds(candidate, expected, stop)
         else:
             fits = candidate.is_symlink() or not candidate.is_file()
         if fits:
             return candidates.pop(index)
-    return candidates.pop(0)
+    return None
 
 
 def _literal(probe: str) -> str | None:
@@ -141,8 +140,9 @@ def _is_link(item: dict) -> bool:
 
 def link_sources_to_resolve(items: list[dict]) -> list[str]:
     """Originals of Borg 1 hard links that the listing does not hold: they
-    are listed on their own for their size and digest."""
-    listed = {item["path"] for item in items}
+    are listed on their own for their size and digest. A listed name with a
+    `?` can be another file's, so such an original is listed in any case."""
+    listed = {item["path"] for item in items if "?" not in item["path"]}
     return sorted({item["source"] for item in items if _is_link(item)} - listed)
 
 
@@ -254,15 +254,14 @@ def compare_restored_probe_paths(
                 result.absent_paths.append(probe)
         elif not any(_under(item["path"], literal) for item in items):
             result.absent_paths.append(literal)
-    content = {
-        item["path"]: item for item in [*items, *(masters or [])] if item.get("sha256")
-    }
+    # Borg 1 can list two originals under one name.
+    content: dict[str, list[dict]] = {}
+    for item in [*items, *(masters or [])]:
+        if item.get("sha256"):
+            content.setdefault(item["path"], []).append(item)
     inside: dict[Path, bool] = {}
-    # Names listed alike need a restored path each, also where all but one
-    # were lost.
-    for path, count in Counter(item["path"] for item in items).items():
-        if count > 1 and "?" in path:
-            unlisted.setdefault(path, [])
+    # Overlapping sources list one file twice: an equal item shares its path.
+    taken: dict[tuple, Path] = {}
     # Borg 2 lists such a path exactly: it is that item's alone.
     exact = {root / item["path"] for item in items} if unlisted else set()
     for path, candidates in unlisted.items():
@@ -273,7 +272,7 @@ def compare_restored_probe_paths(
         if stop.is_set():
             raise ComparisonStopped
         path = item["path"]
-        expected_item = content.get(item["source"]) if _is_link(item) else item
+        expected = content.get(item["source"], []) if _is_link(item) else [item]
         target = root / path
         parent = target.parent
         if parent not in inside:
@@ -282,19 +281,32 @@ def compare_restored_probe_paths(
         if target != root and not inside[parent]:
             result.missing.append(path)
             continue
-        if unlisted.get(path):
-            target = _take(unlisted[path], expected_item, stop)
-        elif path in unlisted or not os.path.lexists(target):
+        if path in unlisted:
+            key = tuple(
+                item.get(k) for k in ("path", "type", "size", "sha256", "source")
+            )
+            found = _take(unlisted[path], expected, stop)
+            if found is not None:
+                taken[key] = found
+            elif key in taken:
+                found = taken[key]
+            elif unlisted[path]:
+                found = unlisted[path].pop(0)
+            else:
+                result.missing.append(path)
+                continue
+            target = found
+        elif not os.path.lexists(target):
             result.missing.append(path)
             continue
-        if expected_item is None:
+        if not expected:
             # a hard link whose original is not in the archive's listing
             result.mismatched.append(path)
             continue
-        if not expected_item.get("sha256"):
+        if not expected[0].get("sha256"):
             continue  # a directory, link or device: present is all it can be
         result.files += 1
-        result.bytes += int(expected_item.get("size") or 0)
-        if not _holds(target, expected_item, stop):
+        result.bytes += int(expected[0].get("size") or 0)
+        if not _holds(target, expected, stop):
             result.mismatched.append(path)
     return result

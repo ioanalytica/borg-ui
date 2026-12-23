@@ -322,7 +322,9 @@ operation's `result.probe_verification` keeps `files`, `bytes`, `missing`,
 - **Names that are not UTF-8**: Borg 2 gives the exact bytes in `path_b64`,
   which is read instead of `path`. Borg 1 only writes `?` for each byte it
   cannot show: the restored tree is searched for the names that read so, and
-  each listed item takes one of them.
+  each listed item takes one of them. Equal items share one, because Borg lists
+  a file once for each source that holds it; two files with the same content
+  whose names read alike therefore count as one.
 - **Hashing runs in a worker thread**, so a large probe does not stall the
   API on the event loop.
 - **Full-archive mode is not hashed**: it already reads every item, and a
